@@ -193,18 +193,45 @@
                                       order => order(),
                                       limit => limit(),
                                       tab => tr_source(),
-                                      filter => complete | return | exception | all}.
--type call_stat_options() :: #{tab => tr_source(),
-                               filter => complete | return | exception | all}.
-
-%% Options for sorted call statistics.
+                                      filter => call_stat_filter()}.
+%% Options for sorted function call statistics.
 %%
 %% `sort_by' is the field to sort by (default: `acc_time').
 %% `order' is ascending or descending (default: `desc').
 %% `limit' is the maximum number of rows returned (default: `infinity').
+%%
+%% See {@link call_stat_options()} for remaining options.
+
+-type call_stat_options() :: #{tab => tr_source(),
+                               filter => call_stat_filter()}.
+%% Options for function call statistics.
+%%
+%% `tab' is the ETS table or list of traces.
+%% `filter' decides which function calls to include.
+%%
+%% See {@link call_stat_filter()} for filtering options.
 
 -type order() :: asc | desc.
 -type call_stat_field() :: count | acc_time | own_time.
+
+-type call_stat_filter() :: all | complete | return | exception.
+%% Decides which function calls should be included in the statistics.
+%%
+%% `all' (default) includes all calls, even unfinished ones, for which
+%% times include only intervals observed up to the last trace from the same process.
+%% `complete' includes only calls with a matching return or exception trace.
+%% `return' includes only calls that returned normally.
+%% `exception' includes only calls that ended with an exception.
+
+-type call_stat_result(Key) :: #{Key => {call_count(), acc_time(), own_time()}}.
+-type call_stat_pid_all(Key) ::
+    {tr() | no_tr, [Key | no_key], #{Key => pos_integer()}}.
+-type call_stat_pid_filtered(Key) ::
+    {tr() | no_tr, [no_key | {Key, own_time()}], #{Key => [{integer(), acc_time()}]}}.
+-type call_stat_state(Key) ::
+    {#{pid() => call_stat_pid_all(Key)}, call_stat_result(Key), all}
+  | {#{pid() => call_stat_pid_filtered(Key)}, call_stat_result(Key),
+     complete | return | exception}.
 
 -type call() :: {call, {module(), atom(), list()}}.
 -type result() :: {return | exception, any()}. % Result of a function call.
@@ -540,14 +567,14 @@ sorted_call_stat(KeyF, Options) ->
 %% @doc Returns call time statistics for traces selected from `tab()'.
 %%
 %% @see call_stat/2
--spec call_stat(selector(Key)) -> #{Key => {call_count(), acc_time(), own_time()}}.
+-spec call_stat(selector(Key)) -> call_stat_result(Key).
 call_stat(KeyF) ->
     call_stat(KeyF, #{}).
 
 %% @doc Returns call time statistics for traces selected from {@link tr_source()}.
 %%
 %% Calls are aggregated by `Key' returned by `KeyF'.
--spec call_stat(selector(Key), call_stat_options()) -> #{Key => {call_count(), acc_time(), own_time()}}.
+-spec call_stat(selector(Key), call_stat_options()) -> call_stat_result(Key).
 call_stat(KeyF, Options) ->
     Tab = maps:get(tab, Options, tab()),
     Filter = maps:get(filter, Options, all),
@@ -1086,16 +1113,18 @@ filter_range(_PrefF, #tr{event = Event}, _State, _MaxDepth) when ?is_msg(Event) 
 
 %% Call stat
 
--spec sort_call_stat(call_stat_field(), #{Key => {call_count(), acc_time(), own_time()}}) ->
+-spec sort_call_stat(call_stat_field(), call_stat_result(Key)) ->
     [{Key, call_count(), acc_time(), own_time()}].
 sort_call_stat(SortBy, MapStat) ->
     Rows = [{Key, Count, AccTime, OwnTime} || {Key, {Count, AccTime, OwnTime}} <- maps:to_list(MapStat)],
     lists:keysort(sort_by_pos(SortBy), Rows).
 
+-spec sort_by_pos(call_stat_field()) -> 2 | 3 | 4.
 sort_by_pos(count) -> 2;
 sort_by_pos(acc_time) -> 3;
 sort_by_pos(own_time) -> 4.
 
+-spec call_stat_step(selector(Key), tr(), call_stat_state(Key)) -> call_stat_state(Key).
 call_stat_step(_KeyF, #tr{event = Event}, State) when ?is_msg(Event) ->
     State;
 call_stat_step(KeyF, Tr = #tr{pid = Pid}, {ProcessStates, Stat, all}) ->
@@ -1117,6 +1146,7 @@ call_stat_step(KeyF, Tr = #tr{pid = Pid}, {ProcessStates, Stat, Filter}) ->
 
 %% Call stat operations: all
 
+-spec get_key(selector(Key), [Key | no_key], tr()) -> Key | no_key.
 get_key(KeyF, _Stack, T = #tr{event = call}) ->
     try KeyF(T) catch _:_ -> no_key end;
 get_key(_KeyF, [Key | _], #tr{event = Event}) when ?is_return(Event) ->
@@ -1126,6 +1156,7 @@ get_key(_, [], #tr{event = Event, mfa = MFA}) when ?is_return(Event) ->
     logger:warning("Found a return trace from ~p:~p/~p without a call trace", [M, F, A]),
     no_key.
 
+-spec update_stack(Key | no_key, [Key | no_key], tr()) -> [Key | no_key].
 update_stack(Key, Stack, #tr{event = call}) ->
     [Key | Stack];
 update_stack(_, [_ | Rest], #tr{event = Event}) when ?is_return(Event) ->
@@ -1133,6 +1164,7 @@ update_stack(_, [_ | Rest], #tr{event = Event}) when ?is_return(Event) ->
 update_stack(_, [], #tr{event = Event}) when ?is_return(Event) ->
     [].
 
+-spec update_depth(#{Key => pos_integer()}, tr(), Key | no_key) -> #{Key => pos_integer()}.
 update_depth(Depths, _, no_key) ->
     Depths;
 update_depth(Depths, #tr{event = call}, Key) ->
@@ -1146,6 +1178,8 @@ update_depth(Depths, #tr{event = Event}, Key) when ?is_return(Event) ->
         #{Key := Depth} -> Depths#{Key := Depth - 1}
     end.
 
+-spec update_stat(call_stat_result(Key), tr(), Key | no_key, call_stat_pid_all(Key)) ->
+    call_stat_result(Key).
 update_stat(Stat, Tr, Key, {LastTr, Stack, Depths}) ->
     Stat1 = add_current_time_delta(LastTr, Tr, Stack, Depths, Stat),
     case Tr#tr.event =:= call andalso Key =/= no_key of
@@ -1154,6 +1188,8 @@ update_stat(Stat, Tr, Key, {LastTr, Stack, Depths}) ->
     end.
 
 %% For all calls, update their time with the current delta
+-spec add_current_time_delta(tr() | no_tr, tr(), [Key | no_key],
+                             #{Key => pos_integer()}, call_stat_result(Key)) -> call_stat_result(Key).
 add_current_time_delta(#tr{ts = LastTS}, #tr{ts = TS}, Stack, Depths, Stat) ->
     Delta = TS - LastTS,
     Stat1 = maps:fold(fun(Key, _, Acc) -> update_acc_time(Key, Delta, Acc) end, Stat, Depths),
@@ -1167,6 +1203,7 @@ add_current_time_delta(_, _, _, _, Stat) ->
 
 %% Call stat operations: filtered
 
+-spec get_key_filtered(selector(Key), [no_key | {Key, own_time()}], tr()) -> Key | no_key.
 get_key_filtered(KeyF, _Stack, T = #tr{event = call}) ->
     try KeyF(T) catch _:_ -> no_key end;
 get_key_filtered(_KeyF, [no_key | _], #tr{event = Event}) when ?is_return(Event) ->
@@ -1178,6 +1215,8 @@ get_key_filtered(_, [], #tr{event = Event, mfa = MFA}) when ?is_return(Event) ->
     logger:warning("Found a return trace from ~p:~p/~p without a call trace", [M, F, A]),
     no_key.
 
+-spec update_stack(Key | no_key, [no_key | {Key, own_time()}], tr(), tr() | no_tr) ->
+    {[no_key | {Key, own_time()}], own_time()}.
 update_stack(Key, Stack, T = #tr{event = call}, LastTr) ->
     NewStack = case Stack of
                    [{ParentKey, OwnTime} | Rest] ->
@@ -1199,6 +1238,9 @@ update_stack(_, [], #tr{event = Event}, _) when ?is_return(Event) ->
 
 %% Each key has a stack of {StartTS, KeyTime} entries for this process.
 %% KeyTime is the duration already reported for matching descendants of the same key.
+-spec update_key_times(#{Key => [{integer(), acc_time()}]}, tr(), Key | no_key,
+                       complete | return | exception) ->
+    {#{Key => [{integer(), acc_time()}]}, acc_time()}.
 update_key_times(KeyTimes, _, no_key, _) ->
     {KeyTimes, 0};
 update_key_times(KeyTimes, #tr{event = call, ts = TS}, Key, _) ->
@@ -1219,6 +1261,8 @@ update_key_times(KeyTimes, #tr{event = Event, ts = TS}, Key, Filter) when ?is_re
                   end,
     {NewKeyTimes, AccTimeDelta}.
 
+-spec update_stat(call_stat_result(Key), tr(), Key | no_key, acc_time(), own_time(),
+                  complete | return | exception) -> call_stat_result(Key).
 update_stat(Stat, #tr{event = Event}, Key, AccTime, OwnTime, Filter)
   when Key =/= no_key, ?is_return(Event), Filter =:= complete orelse Filter =:= Event ->
     Stat1 = update_acc_time(Key, AccTime, Stat),
@@ -1227,16 +1271,19 @@ update_stat(Stat, #tr{event = Event}, Key, AccTime, OwnTime, Filter)
 update_stat(Stat, _Tr, _Key, _AccTime, _OwnTime, _Filter) ->
     Stat.
 
+-spec update_count(Key, call_stat_result(Key)) -> call_stat_result(Key).
 update_count(Key, Stat) ->
     {Count, AccTime, OwnTime} = maps:get(Key, Stat, {0, 0, 0}),
     Stat#{Key => {Count + 1, AccTime, OwnTime}}.
 
+-spec update_acc_time(Key, acc_time(), call_stat_result(Key)) -> call_stat_result(Key).
 update_acc_time(_, 0, Stat) ->
     Stat;
 update_acc_time(Key, Delta, Stat) ->
     {Count, AccTime, OwnTime} = maps:get(Key, Stat, {0, 0, 0}),
     Stat#{Key => {Count, AccTime + Delta, OwnTime}}.
 
+-spec update_own_time(Key, own_time(), call_stat_result(Key)) -> call_stat_result(Key).
 update_own_time(_, 0, Stat) ->
     Stat;
 update_own_time(Key, Delta, Stat) ->
