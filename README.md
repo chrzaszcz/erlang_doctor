@@ -485,6 +485,12 @@ You can use the provided function to do filtering as well:
 #{0 => {1,1952,1952},1 => {1,3983,2031},2 => {1,5764,1781}}
 ```
 
+There is `tr:call_stat/2` as well. The second argument is a map of options:
+
+- `tab` is the ETS table or list of traces to use (default: `tr:tab()`).
+- `filter` selects `all` calls (default), `complete` calls with a return or exception trace,
+  only normal `return`s, or only `exception`s. It applies to both call counts and times.
+
 ### Sorted call statistics: `sorted_call_stat`
 
 You can sort the call stat by accumulated time (descending) with `tr:sorted_call_stat/1`:
@@ -505,6 +511,8 @@ The second argument of this function is a [map of options](https://hexdocs.pm/er
 - `sort_by` is the field to sort by: `count`, `acc_time` (default) or `own_time`.
 - `order` is `asc` or `desc` (default).
 - `limit` is the maximum number of rows returned: a positive integer or `infinity` (default).
+
+It also accepts the `tab` and `filter` options described for `tr:call_stat/2` above.
 
 To pretty-print the statistics, use `tr:print_sorted_call_stat/1`.
 There is `tr:print_sorted_call_stat/2` as well with the same [map of options](https://hexdocs.pm/erlang_doctor/1.0.0/tr.html#t:sorted_call_stat_options/0) as `tr:sorted_call_stat/2`.
