@@ -1326,6 +1326,8 @@ foldl(F, InitialState, Tab) -> ets:foldl(F, InitialState, Tab).
 maybe_length(L) when is_list(L) -> length(L);
 maybe_length(I) when is_integer(I) -> I.
 
+pretty_print_tuple_list([]) ->
+    ok;
 pretty_print_tuple_list(TList) ->
     MaxSize = lists:max([tuple_size(T) || T <- TList]),
     L = [pad([lists:flatten(io_lib:format("~p", [Item])) || Item <- tuple_to_list(T)], MaxSize) || T <- TList],
