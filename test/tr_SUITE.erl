@@ -73,6 +73,8 @@ groups() ->
                   simple_total_with_messages,
                   acc_and_own_for_recursion,
                   acc_and_own_for_recursion_with_exception,
+                  acc_and_own_for_mixed_outcomes,
+                  acc_and_own_for_unfinished_parent,
                   acc_and_own_for_indirect_recursion,
                   dump_and_load,
                   interleave,
@@ -648,26 +650,107 @@ acc_and_own_for_recursion(_Config) ->
     ?MODULE:sleepy_factorial(2),
     wait_for_traces(6),
     tr:stop_tracing(),
-    Stat = tr:sorted_call_stat(fun(#tr{data = [Arg]}) -> Arg end),
+    KeyF = fun(#tr{data = [Arg]}) -> Arg end,
+    Stat = tr:sorted_call_stat(KeyF),
     ct:pal("Stat: ~p~n", [Stat]),
     [{2, 1, Acc2, Own2},
      {1, 1, Acc1, Own1},
      {0, 1, Acc0, Acc0}] = Stat,
     ?assertEqual(Acc2, Own2 + Own1 + Acc0),
-    ?assertEqual(Acc1, Own1 + Acc0).
+    ?assertEqual(Acc1, Own1 + Acc0),
+
+    %% Test options
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => all})),
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => complete})),
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => return})),
+    ?assertEqual([], tr:sorted_call_stat(KeyF, #{filter => exception})),
+    ?assertEqual(ok, tr:print_sorted_call_stat(KeyF, #{filter => exception})).
 
 acc_and_own_for_recursion_with_exception(_Config) ->
     tr:trace([{?MODULE, bad_factorial, 1}]),
     ?assertError(_, ?MODULE:bad_factorial(2)),
     wait_for_traces(6),
     tr:stop_tracing(),
-    Stat = tr:sorted_call_stat(fun(#tr{data = [Arg]}) -> Arg end),
+    KeyF = fun(#tr{data = [Arg]}) -> Arg end,
+    Stat = tr:sorted_call_stat(KeyF),
     ct:pal("Stat: ~p~n", [Stat]),
     [{2, 1, Acc2, Own2},
      {1, 1, Acc1, Own1},
      {0, 1, Acc0, Acc0}] = Stat,
     ?assertEqual(Acc2, Own2 + Own1 + Acc0),
-    ?assertEqual(Acc1, Own1 + Acc0).
+    ?assertEqual(Acc1, Own1 + Acc0),
+
+    %% Test options
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => all})),
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => complete})),
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => exception})),
+    ?assertEqual([], tr:sorted_call_stat(KeyF, #{filter => return})).
+
+acc_and_own_for_mixed_outcomes(_Config) ->
+    tr:trace([{?MODULE, catch_failure, 0},
+              {?MODULE, fail_after_factorial, 0},
+              {?MODULE, sleepy_factorial, 1}]),
+    ok = ?MODULE:catch_failure(),
+    wait_for_traces(6),
+    tr:stop_tracing(),
+    [#tr{event = call, mfa = {_, catch_failure, 0}, ts = T1},
+     #tr{event = call, mfa = {_, fail_after_factorial, 0}, ts = T2},
+     #tr{event = call, mfa = {_, sleepy_factorial, 1}, ts = T3},
+     #tr{event = return, mfa = {_, sleepy_factorial, 1}, ts = T4},
+     #tr{event = exception, mfa = {_, fail_after_factorial, 0}, ts = T5},
+     #tr{event = return, mfa = {_, catch_failure, 0}, ts = T6}] = tr:select(),
+    Duration = T6 - T1,
+    Call1Own = (T2 - T1) + (T6 - T5),
+    Call1 = {1, Duration, Call1Own}, % returned
+    Call2 = {1, T5 - T2, (T3 - T2) + (T5 - T4)}, % raised exception
+    Call3 = {1, T4 - T3, T4 - T3}, % returned
+
+    ByFunction = fun(#tr{mfa = {_, F, _}}) -> F end,
+    Returned = #{catch_failure => Call1, sleepy_factorial => Call3},
+    All = Returned#{fail_after_factorial => Call2},
+    ?assertEqual(All, tr:call_stat(ByFunction, #{filter => all})),
+    ?assertEqual(All, tr:call_stat(ByFunction, #{filter => complete})),
+    ?assertEqual(Returned, tr:call_stat(ByFunction, #{filter => return})),
+    ?assertEqual(#{fail_after_factorial => Call2}, tr:call_stat(ByFunction, #{filter => exception})),
+
+    ByTotal = fun(_) -> total end,
+    Total = #{total => {3, Duration, Duration}},
+    ?assertEqual(Total, tr:call_stat(ByTotal, #{filter => all})),
+    ?assertEqual(Total, tr:call_stat(ByTotal, #{filter => complete})),
+    ?assertEqual(#{total => {2, Duration, Call1Own + (T4 - T3)}},
+                 tr:call_stat(ByTotal, #{filter => return})),
+    ?assertEqual(#{total => Call2}, tr:call_stat(ByTotal, #{filter => exception})).
+
+acc_and_own_for_unfinished_parent(_Config) ->
+    tr:trace([{?MODULE, factorial_and_wait, 1}, {?MODULE, sleepy_factorial, 1},
+              {?MODULE, wait_and_reply, 1}]),
+    Pid = spawn_link(?MODULE, factorial_and_wait, [self()]),
+    receive {started, Pid} -> ok end,
+    wait_for_traces(4),
+    tr:stop_tracing(),
+    Pid ! reply,
+    receive {finished, Pid} -> ok end,
+    [#tr{pid = Pid, event = call, mfa = {_, factorial_and_wait, 1}, ts = T1},
+     #tr{pid = Pid, event = call, mfa = {_, sleepy_factorial, 1}, ts = T2},
+     #tr{pid = Pid, event = return, mfa = {_, sleepy_factorial, 1}, ts = T3},
+     #tr{pid = Pid, event = call, mfa = {_, wait_and_reply, 1}, ts = T4}] = tr:select(),
+    Duration = T4 - T1,
+    Parent = {1, Duration, (T2 - T1) + (T4 - T3)},
+    Child = {1, T3 - T2, T3 - T2},
+
+    ByFunction = fun(#tr{mfa = {_, F, _}}) -> F end,
+    All = #{factorial_and_wait => Parent, sleepy_factorial => Child, wait_and_reply => {1, 0, 0}},
+    ?assertEqual(All, tr:call_stat(ByFunction, #{filter => all})),
+    ?assertEqual(#{sleepy_factorial => Child}, tr:call_stat(ByFunction, #{filter => complete})),
+    ?assertEqual(#{sleepy_factorial => Child}, tr:call_stat(ByFunction, #{filter => return})),
+    ?assertEqual(#{}, tr:call_stat(ByFunction, #{filter => exception})),
+
+    %% The completed child contributes even while its parent shares the key and remains open.
+    ByTotal = fun(_) -> total end,
+    ?assertEqual(#{total => {3, Duration, Duration}}, tr:call_stat(ByTotal, #{filter => all})),
+    ?assertEqual(#{total => Child}, tr:call_stat(ByTotal, #{filter => complete})),
+    ?assertEqual(#{total => Child}, tr:call_stat(ByTotal, #{filter => return})),
+    ?assertEqual(#{}, tr:call_stat(ByTotal, #{filter => exception})).
 
 acc_and_own_for_indirect_recursion(_Config) ->
     tr:trace([?MODULE]),
@@ -726,9 +809,16 @@ call_without_return(_Config) ->
     P1 ! reply,
     receive {finished, P1} -> ok end,
     [#tr{pid = P1, event = call}] = tr:select(),
-    Stat = tr:sorted_call_stat(fun(#tr{mfa = {_, F, _}, data = Data}) -> {F, Data} end),
+    KeyF = fun(#tr{mfa = {_, F, _}, data = Data}) -> {F, Data} end,
+    Stat = tr:sorted_call_stat(KeyF),
     ct:pal("Stat: ~p~n", [Stat]),
-    ?assertEqual([{{wait_and_reply, [Self]}, 1, 0, 0}], Stat). % time is zero
+    ?assertEqual([{{wait_and_reply, [Self]}, 1, 0, 0}], Stat), % time is zero
+
+    %% Test options
+    ?assertEqual(Stat, tr:sorted_call_stat(KeyF, #{filter => all})),
+    ?assertEqual([], tr:sorted_call_stat(KeyF, #{filter => complete})),
+    ?assertEqual([], tr:sorted_call_stat(KeyF, #{filter => return})),
+    ?assertEqual([], tr:sorted_call_stat(KeyF, #{filter => exception})).
 
 return_without_call(_Config) ->
     P1 = spawn_link(?MODULE, wait_and_reply, [self()]),
@@ -777,7 +867,14 @@ sorted_call_stat_options(_Config) ->
     ?assertEqual([Fact0, Fact1, Wait], tr:sorted_call_stat(KeyF, #{sort_by => count})),
     ?assertEqual([Wait, Fact1, Fact0], tr:sorted_call_stat(KeyF, #{sort_by => count, order => asc})),
     ?assertEqual([Wait, Fact0, Fact1], tr:sorted_call_stat(KeyF, #{sort_by => own_time})),
-    ?assertEqual([Fact1, Fact0, Wait], tr:sorted_call_stat(KeyF, #{sort_by => own_time, order => asc})).
+    ?assertEqual([Fact1, Fact0, Wait], tr:sorted_call_stat(KeyF, #{sort_by => own_time, order => asc})),
+
+    %% Omit the final return from wait_and_reply so only the factorial calls are complete.
+    Traces = tr:filter(fun(#tr{index = I}) -> I < 12 end),
+    Options = #{tab => Traces, filter => complete, sort_by => count},
+    ?assertEqual([Fact0, Fact1], tr:sorted_call_stat(KeyF, Options)),
+    ?assertEqual([Fact1, Fact0], tr:sorted_call_stat(KeyF, Options#{order => asc})),
+    ?assertEqual([Fact1], tr:sorted_call_stat(KeyF, Options#{order => asc, limit => 1})).
 
 dump_and_load(_Config) ->
     DumpFile = "dump",
@@ -893,6 +990,20 @@ sleepy_factorial(0) ->
 bad_factorial(N) when N > 0 ->
     timer:sleep(1),
     N * bad_factorial(N - 1).
+
+catch_failure() ->
+    try fail_after_factorial()
+    catch error:failed -> ok
+    end.
+
+fail_after_factorial() ->
+    sleepy_factorial(0),
+    error(failed).
+
+factorial_and_wait(Sender) ->
+    sleepy_factorial(0),
+    timer:sleep(1), % Ensure the parent has measurable own time.
+    wait_and_reply(Sender).
 
 factorial_with_helper(N) when N > 0 ->
     timer:sleep(1),
