@@ -41,7 +41,8 @@
          mfarity/1,
          mfargs/2,
          ts/1,
-         to_map/1]).
+         to_map/1,
+         to_preview/1, to_preview/2]).
 
 %% gen_server callbacks
 -export([init/1,
@@ -280,6 +281,9 @@
 
 -type tree_item() :: {acc_time(), call_tree_count(), tree()}.
 %% Function call tree with its accumulated time and number of repetitions.
+
+-type preview_options() :: #{max_bytes => non_neg_integer()}.
+%% `max_bytes' (default: 256, minimum: 3) limits the data preview size, in bytes.
 
 -type prev_next_options() :: #{tab => table(),
                                pred => pred(tr())}.
@@ -741,6 +745,38 @@ ts(#tr{ts = TS}) -> calendar:system_time_to_rfc3339(TS, [{unit, microsecond}]).
 to_map(#tr{} = Tr) ->
     IndexedFields = enumerate([record | record_info(fields, tr)]),
     maps:from_list(lists:map(fun ({Index, Field}) -> {Field, element(Index, Tr)} end, IndexedFields)).
+
+%% @doc Returns a trace map without the record tag, with an RFC 3339 timestamp
+%% and a printable data preview. Both are UTF-8 binaries. The data preview
+%% occupies at most 256 bytes.
+%% @see to_preview/2
+-spec to_preview(tr()) -> map().
+to_preview(Tr) ->
+    to_preview(Tr, #{}).
+
+%% @doc Like `to_preview/1', with a configurable byte limit for the data field.
+%% `max_bytes' must be an integer of at least 3 to leave room for `...'.
+-spec to_preview(tr(), preview_options()) -> map().
+to_preview(#tr{data = Data} = Tr, Options) ->
+    MaxBytes = maps:get(max_bytes, Options, 256),
+    Map = maps:remove(record, to_map(Tr)),
+    Map#{data := preview_data(Data, MaxBytes), ts := list_to_binary(ts(Tr))}.
+
+preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= 3 ->
+    %% A fixed print depth would truncate long binaries even with a larger budget.
+    Text = io_lib:format("~0tp", [Data], [{chars_limit, MaxBytes}]),
+    Preview = limit_preview_bytes(unicode:characters_to_binary(Text), MaxBytes),
+    binary:copy(Preview).
+
+%% chars_limit is soft. Reserve space for "..." and discard any partial UTF-8 character.
+limit_preview_bytes(Bin, MaxBytes) when byte_size(Bin) =< MaxBytes ->
+    Bin;
+limit_preview_bytes(Bin, MaxBytes) ->
+    Prefix = binary:part(Bin, 0, MaxBytes - 3),
+    case unicode:characters_to_binary(Prefix) of
+        {incomplete, Valid, _} -> <<Valid/binary, "...">>;
+        Valid -> <<Valid/binary, "...">>
+    end.
 
 enumerate(List) ->
     lists:zip(lists:seq(1, length(List)), List).

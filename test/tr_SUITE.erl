@@ -67,7 +67,8 @@ groups() ->
              do,
              next,
              prev,
-             to_map]},
+             to_map,
+             to_preview]},
      {call_stat, [simple_total,
                   tree_total,
                   simple_total_with_messages,
@@ -446,6 +447,17 @@ to_map(_Config) ->
                    ts => 1766078114348924,
                    info => no_info},
                  tr:to_map(Trace)).
+
+to_preview(_Config) ->
+    Trace = #tr{index = 1, pid = self(), event = recv, data = "café noir", ts = 1},
+    Timestamp = list_to_binary(tr:ts(Trace)),
+    Full = tr:to_preview(Trace),
+    ?assertMatch(#{data := <<"\"café noir\""/utf8>>, ts := Timestamp}, Full),
+    ?assertError(function_clause, tr:to_preview(Trace, #{max_bytes => 2})),
+    ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, #{max_bytes => 3})),
+    %% The byte limit cuts through é, so the preview ends before it.
+    ?assertMatch(#{data := <<"\"caf...">>}, tr:to_preview(Trace, #{max_bytes => 8})),
+    ?assertEqual(Full, tr:to_preview(Trace, #{max_bytes => 20})).
 
 single_tb(_Config) ->
     tr:trace([{?MODULE, fib, 1}]),
