@@ -101,15 +101,13 @@
 -type table() :: atom(). % ETS table name.
 -type mfargs() :: {module(), atom(), list()}. % Module, function and arguments.
 
--type init_options() :: #{tab => table(), index => index(), limit => limit()}.
+-type init_options() :: #{tab => table(), limit => limit()}.
 %% Initialization options.
 %%
 %% `tab' is the ETS table used for storing traces (default: `trace').
-%% `index' is the index value of the first inserted trace (default: 1).
 %% When size of `tab' reaches the optional `limit', tracing is stopped.
 
 -type state() :: #{tab := table(),
-                   index := index(),
                    limit := limit(),
                    trace := none | trace_spec(),
                    tracer_pid := none | pid()}.
@@ -824,7 +822,7 @@ enumerate(List) ->
 next_index(Tab) ->
     case ets:last(Tab) of
         I when is_integer(I) -> I + 1;
-        _ -> initial_index()
+        _ -> 1
     end.
 
 %% gen_server callbacks
@@ -833,13 +831,10 @@ next_index(Tab) ->
 -spec init(init_options()) -> {ok, state()}.
 init(Opts) ->
     process_flag(trap_exit, true),
-    Defaults = #{tab => default_tab(),
-                 index => initial_index(),
-                 limit => application:get_env(erlang_doctor, limit, infinity)},
-    FinalOpts = #{tab := Tab} = maps:merge(Defaults, Opts),
-    State = maps:merge(FinalOpts, #{trace => none, tracer_pid => none}),
+    Tab = maps:get(tab, Opts, default_tab()),
+    Limit = maps:get(limit, Opts, application:get_env(erlang_doctor, limit, infinity)),
     create_tab(Tab),
-    {ok, State}.
+    {ok, #{tab => Tab, limit => Limit, trace => none, tracer_pid => none}}.
 
 %% @private
 -spec handle_call(any(), {pid(), any()}, state()) -> {reply, ok | {error, atom()}, state()}.
@@ -855,7 +850,7 @@ handle_call({stop_trace, call}, _From, State = #{trace := #{}}) ->
     {reply, ok, stop_trace(State)};
 handle_call(clean, _From, State = #{tab := Tab}) ->
     ets:delete_all_objects(Tab),
-    {reply, ok, State#{index := next_index(Tab)}};
+    {reply, ok, State};
 handle_call({dump, File}, _From, State = #{tab := Tab}) ->
     Reply = ets:tab2file(Tab, File),
     {reply, Reply, State};
@@ -871,7 +866,7 @@ handle_call({load, File}, _From, State) ->
             {error, {non_empty_trace_table, Tab}}
     end,
     NewState = case Reply of
-                   {ok, NewTab} -> State#{tab := NewTab, index := next_index(NewTab)};
+                   {ok, NewTab} -> State#{tab := NewTab};
                    _ -> State
                end,
     {reply, Reply, NewState};
@@ -882,7 +877,7 @@ handle_call({set_tab, NewTab}, _From, State) ->
         undefined -> create_tab(NewTab);
         [_|_] -> ok
     end,
-    {reply, ok, State#{tab := NewTab, index := next_index(NewTab)}};
+    {reply, ok, State#{tab := NewTab}};
 handle_call(Req, From, State) ->
     logger:error("Unexpected call ~p from ~p.", [Req, From]),
     {reply, ok, State}.
@@ -1027,9 +1022,9 @@ trace_pattern_and_opts({Mod, Opts}) when is_atom(Mod) -> {{Mod, '_', '_'}, Opts}
 trace_pattern_and_opts({{_M, _F, _A} = MFA, Opts}) -> {MFA, Opts}.
 
 -spec start_tracer_loop(state(), trace_spec()) -> no_return().
-start_tracer_loop(#{tab := Tab, index := Index, limit := Limit}, Spec) ->
+start_tracer_loop(#{tab := Tab, limit := Limit}, Spec) ->
     PidsTab = setup_msg_tracing(Spec),
-    loop(Tab, Index, Limit, PidsTab).
+    loop(Tab, next_index(Tab), Limit, PidsTab).
 
 -spec loop(table(), index(), limit(), traced_pids_tab()) -> no_return().
 loop(_Tab, Index, Limit, _PidsTab) when Index > Limit ->
@@ -1505,10 +1500,6 @@ insert_top_call_trees_item(TreeItem, Set, MaxSize) ->
     end.
 
 %% Helpers
-
--spec initial_index() -> index().
-initial_index() ->
-    1.
 
 tab(#{tab := Tab}) -> Tab;
 tab(#{}) -> tab().

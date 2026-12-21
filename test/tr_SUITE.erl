@@ -38,7 +38,8 @@ groups() ->
     [{start_stop, [limit,
                    stop_while_tracing,
                    duplicates]},
-     {trace, [single_pid,
+     {trace, [restart_tracing,
+              single_pid,
               single_pid_with_msg,
               msg_after_traced_call,
               new_children_first,
@@ -155,6 +156,19 @@ duplicates(_Config) ->
 
     ok = tr:stop(),
     ?assertExit(noproc, tr:stop()).
+
+restart_tracing(_Config) ->
+    MFA = {?MODULE, fib, 1},
+    ok = tr:trace([MFA], [self()]),
+    fib(0),
+    wait_for_traces(2),
+    ok = tr:stop_tracing(),
+    ok = tr:trace([MFA], [self()]),
+    fib(1),
+    wait_for_traces(4),
+    ok = tr:stop_tracing(),
+    [#tr{index = 1, data = [0]}, #tr{index = 2, data = 0},
+     #tr{index = 3, data = [1]}, #tr{index = 4, data = 1}] = tr:select().
 
 single_pid(_Config) ->
     Pid = spawn_link(fun ?MODULE:async_factorial/0),
