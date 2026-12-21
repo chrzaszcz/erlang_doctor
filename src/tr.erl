@@ -458,7 +458,7 @@ tracebacks(PredF) ->
 %% @doc Returns tracebacks of all matching traces from {@link tr_source()}.
 -spec tracebacks(pred(tr()), tb_options()) -> [[tr()]] | [tr()] | [tb_tree()].
 tracebacks(PredF, Options) when is_map(Options) ->
-    Tab = maps:get(tab, Options, tab()),
+    Tab = tab(Options),
     Output = maps:get(output, Options, shortest),
     Format = maps:get(format, Options, list),
     Limit = maps:get(limit, Options, infinity),
@@ -510,7 +510,7 @@ ranges(PredF) ->
 %% @doc Returns lists of traces from {@link tr_source()} between matched calls and corresponding returns.
 -spec ranges(pred(tr()), range_options()) -> [[tr()]].
 ranges(PredF, Options) when is_map(Options) ->
-    Tab = maps:get(tab, Options, tab()),
+    Tab = tab(Options),
     Output = maps:get(output, Options, all),
     InitialState = maps:merge(#{traces => [], pid_states => #{}, max_depth => infinity}, Options),
     FinalState = foldl(fun(T, S) -> range_step(PredF, T, S) end, InitialState, Tab),
@@ -581,7 +581,7 @@ call_stat(KeyF) ->
 %% Calls are aggregated by `Key' returned by `KeyF'.
 -spec call_stat(selector(Key), call_stat_options()) -> call_stat_result(Key).
 call_stat(KeyF, Options) ->
-    Tab = maps:get(tab, Options, tab()),
+    Tab = tab(Options),
     Filter = maps:get(filter, Options, all),
     {ProcessStates, Stat, Filter} = foldl(fun(Tr, State) -> call_stat_step(KeyF, Tr, State) end,
                                           {#{}, #{}, Filter}, Tab),
@@ -667,8 +667,7 @@ seq_next(#tr{index = Index, pid = Pid}) ->
 -spec next(index() | tr(), prev_next_options()) -> tr().
 next(Index, Options) when is_integer(Index) ->
     Pred = maps:get(pred, Options, fun(_) -> true end),
-    Tab = maps:get(tab, Options, tab()),
-    next(Index, Pred, Tab);
+    next(Index, Pred, tab(Options));
 next(#tr{index = Index}, Options) ->
     next(Index, Options).
 
@@ -703,8 +702,7 @@ seq_prev(#tr{index = Index, pid = Pid}) ->
 -spec prev(index() | tr(), prev_next_options()) -> tr().
 prev(Index, Options) when is_integer(Index) ->
     Pred = maps:get(pred, Options, fun(_) -> true end),
-    Tab = maps:get(tab, Options, tab()),
-    prev(Index, Pred, Tab);
+    prev(Index, Pred, tab(Options));
 prev(#tr{index = Index}, Options) ->
     prev(Index, Options).
 
@@ -1341,9 +1339,9 @@ call_tree_stat() ->
 %% @private
 -spec call_tree_stat(call_tree_stat_options()) -> ets:tid().
 call_tree_stat(Options) when is_map(Options) ->
-    TraceTab = maps:get(tab, Options, tab()),
+    TraceTab = tab(Options),
     CallTreeTab = ets:new(call_tree_stat, [public, {keypos, 3}]),
-    InitialState = maps:merge(#{pid_states => #{}, tab => CallTreeTab}, Options),
+    InitialState = #{pid_states => #{}, tab => CallTreeTab},
     foldl(fun(T, S) -> call_tree_stat_step(T, S) end, InitialState, TraceTab),
     CallTreeTab.
 
@@ -1469,6 +1467,9 @@ insert_top_call_trees_item(TreeItem, Set, MaxSize) ->
 -spec initial_index() -> index().
 initial_index() ->
     1.
+
+tab(#{tab := Tab}) -> Tab;
+tab(#{}) -> tab().
 
 default_tab() ->
     trace.
