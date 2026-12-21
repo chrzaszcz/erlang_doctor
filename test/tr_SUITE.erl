@@ -413,6 +413,8 @@ next(_Config) ->
     ?assertEqual(T4, tr:next(T1, #{pred => Pred})),
     ?assertEqual(T4, tr:next(1, #{pred => Pred})),
     ?assertEqual(tr:to_map(T4), tr:next(T1, #{pred => Pred, trace_format => map})),
+    ?assertEqual([T2, T3], tr:filter_next(T1, #{limit => 2})),
+    ?assertEqual([T4], tr:filter_next(1, #{pred => Pred, limit => 1})),
     ?assertError(not_found, tr:next(T4)).
 
 prev(_Config) ->
@@ -430,6 +432,9 @@ prev(_Config) ->
     ?assertEqual(T1, tr:prev(4, #{pred => Pred})),
     ?assertMatch(#{index := 1, data := <<"...">>},
                  tr:prev(4, #{pred => Pred, trace_format => preview, max_bytes => 3})),
+    ?assertEqual([T3, T2, T1], tr:filter_prev(4, #{})),
+    ?assertEqual([tr:to_preview(T1)], tr:filter_prev(T4, #{pred => Pred, trace_format => preview})),
+    ?assertEqual([], tr:filter_prev(T1, #{limit => 1})),
     ?assertError(not_found, tr:prev(T1)).
 
 to_map(_Config) ->

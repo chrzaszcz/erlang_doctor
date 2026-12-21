@@ -20,6 +20,7 @@
 %% API - analysis
 -export([select/0, select/1, select/2,
          filter/1, filter/2,
+         filter_prev/2, filter_next/2,
          traceback/1, traceback/2,
          tracebacks/1, tracebacks/2,
          roots/1, root/1,
@@ -288,6 +289,7 @@
 
 -type prev_next_options() :: #{tab => table(),
                                pred => pred(tr()),
+                               limit => limit(),
                                trace_format => record | map | preview,
                                max_bytes => pos_integer()}.
 %% Options for obtaining previous and next traces.
@@ -429,6 +431,31 @@ filter(F) ->
 filter(F, Tab) ->
     Traces = foldl(fun(Tr, State) -> filter_trace(F, Tr, State) end, [], Tab),
     lists:reverse(Traces).
+
+-spec filter_prev(index() | tr(), prev_next_options()) -> [tr() | map()].
+filter_prev(From, Options) ->
+    filter_from(fun prev/3, From, Options).
+
+-spec filter_next(index() | tr(), prev_next_options()) -> [tr() | map()].
+filter_next(From, Options) ->
+    filter_from(fun next/3, From, Options).
+
+filter_from(F, #tr{index = Index}, Options) ->
+    filter_from(F, Index, Options);
+filter_from(F, Index, Options) when is_integer(Index) ->
+    Tab = tab(Options),
+    Pred = maps:get(pred, Options, fun(_) -> true end),
+    filter_from(fun(I) -> F(I, Pred, Tab) end, Index, Options, 0, []).
+
+filter_from(_, _, #{limit := Count}, Count, Acc) ->
+    lists:reverse(Acc);
+filter_from(F, Index, Options, Count, Acc) ->
+    try F(Index) of
+        T = #tr{index = I} ->
+            filter_from(F, I, Options, Count + 1, [format_trace(T, Options) | Acc])
+    catch
+        error:not_found -> lists:reverse(Acc)
+    end.
 
 %% @doc Returns traceback of the first matching trace from {@link tr_source()}.
 %%
