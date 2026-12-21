@@ -42,7 +42,8 @@
          mfargs/2,
          ts/1,
          to_map/1,
-         to_preview/1, to_preview/2]).
+         to_preview/1, to_preview/2,
+         next_index/1]).
 
 %% gen_server callbacks
 -export([init/1,
@@ -779,6 +780,14 @@ limit_preview_bytes(Bin, MaxBytes) ->
 enumerate(List) ->
     lists:zip(lists:seq(1, length(List)), List).
 
+%% @doc Returns the next available trace index in the given table.
+-spec next_index(table()) -> index().
+next_index(Tab) ->
+    case ets:last(Tab) of
+        I when is_integer(I) -> I + 1;
+        _ -> initial_index()
+    end.
+
 %% gen_server callbacks
 
 %% @private
@@ -807,7 +816,7 @@ handle_call({stop_trace, call}, _From, State = #{trace := #{}}) ->
     {reply, ok, stop_trace(State)};
 handle_call(clean, _From, State = #{tab := Tab}) ->
     ets:delete_all_objects(Tab),
-    {reply, ok, State#{index := index(Tab)}};
+    {reply, ok, State#{index := next_index(Tab)}};
 handle_call({dump, File}, _From, State = #{tab := Tab}) ->
     Reply = ets:tab2file(Tab, File),
     {reply, Reply, State};
@@ -823,7 +832,7 @@ handle_call({load, File}, _From, State) ->
             {error, {non_empty_trace_table, Tab}}
     end,
     NewState = case Reply of
-                   {ok, NewTab} -> State#{tab := NewTab, index := index(NewTab)};
+                   {ok, NewTab} -> State#{tab := NewTab, index := next_index(NewTab)};
                    _ -> State
                end,
     {reply, Reply, NewState};
@@ -834,7 +843,7 @@ handle_call({set_tab, NewTab}, _From, State) ->
         undefined -> create_tab(NewTab);
         [_|_] -> ok
     end,
-    {reply, ok, State#{tab := NewTab, index := index(NewTab)}};
+    {reply, ok, State#{tab := NewTab, index := next_index(NewTab)}};
 handle_call(Req, From, State) ->
     logger:error("Unexpected call ~p from ~p.", [Req, From]),
     {reply, ok, State}.
@@ -884,12 +893,6 @@ filter_trace(F, T, State) ->
     case pred(F, T) of
         true -> [T | State];
         _ -> State
-    end.
-
-index(Tab) ->
-    case ets:last(Tab) of
-        I when is_integer(I) -> I + 1;
-        _ -> initial_index()
     end.
 
 -spec start_trace(state(), trace_spec()) -> state().
