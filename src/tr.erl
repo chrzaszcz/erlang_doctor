@@ -36,6 +36,7 @@
 
 %% API - utilities
 -export([match_data/2, contains_data/2, contains_val/2, match_val/2,
+         compile_pred/2, pred_fun/1, preds/0, delete_pred/1,
          do/1,
          lookup/1,
          next/1, seq_next/1, next/2, prev/1, seq_prev/1, prev/2,
@@ -87,6 +88,9 @@
 %%
 %% For other terms, it can return a different value or fail.
 
+-type pred_name() :: atom().
+-type preds() :: #{pred_name() => binary()}.
+
 -type selector(Data) :: fun((tr()) -> Data).
 %% Trace selector function.
 %%
@@ -110,6 +114,7 @@
 
 -type state() :: #{tab := table(),
                    generation := reference(),
+                   preds := preds(),
                    limit := limit(),
                    trace := none | trace_spec(),
                    tracer_pid := none | pid()}.
@@ -288,7 +293,7 @@
 %% `max_bytes' (default: 256, minimum: 3) limits the data preview size, in bytes.
 
 -type prev_next_options() :: #{tab => table(),
-                               pred => pred(tr()),
+                               pred => pred_name() | pred(tr()),
                                limit => limit(),
                                trace_format => record | map | preview,
                                max_bytes => pos_integer()}.
@@ -364,6 +369,7 @@ stop_tracing() ->
     gen_server:call(?MODULE, {stop_trace, call}, Timeout).
 
 %% @doc Stops the whole `tr' server process.
+%% Purging compiled predicates kills processes still executing them.
 -spec stop() -> ok.
 stop() ->
     gen_server:stop(?MODULE).
@@ -426,13 +432,14 @@ select(F, DataVal) ->
     select(MS, DataVal, [], SelectRes).
 
 %% @doc Returns matching traces from `tab()'.
--spec filter(pred(tr())) -> [tr()].
-filter(F) ->
-    filter(F, tab()).
+-spec filter(pred_name() | pred(tr())) -> [tr()].
+filter(Pred) ->
+    filter(Pred, tab()).
 
 %% @doc Returns matching traces from {@link tr_source()}.
--spec filter(pred(tr()), tr_source()) -> [tr()].
-filter(F, Tab) ->
+-spec filter(pred_name() | pred(tr()), tr_source()) -> [tr()].
+filter(Pred, Tab) ->
+    F = pred_fun(Pred),
     Traces = foldl(fun(Tr, State) -> filter_trace(F, Tr, State) end, [], Tab),
     lists:reverse(Traces).
 
@@ -448,7 +455,7 @@ filter_from(F, #tr{index = Index}, Options) ->
     filter_from(F, Index, Options);
 filter_from(F, Index, Options) when is_integer(Index) ->
     Tab = tab(Options),
-    Pred = maps:get(pred, Options, fun(_) -> true end),
+    Pred = pred_from_options(Options),
     filter_from(fun(I) -> F(I, Pred, Tab) end, Index, Options, 0, []).
 
 filter_from(_, _, #{limit := Count}, Count, Acc) ->
@@ -467,7 +474,7 @@ filter_from(F, Index, Options, Count, Acc) ->
 %% Fails if no trace is matched.
 %%
 %% @see traceback/2
--spec traceback(pred(tr()) | index() | tr()) -> [tr()].
+-spec traceback(pred_name() | pred(tr()) | index() | tr()) -> [tr()].
 traceback(Pred) ->
     traceback(Pred, #{}).
 
@@ -475,25 +482,25 @@ traceback(Pred) ->
 %%
 %% Fails if no trace is matched.
 %% The `limit' option does not apply.
--spec traceback(pred(tr()) | index() | tr(), tb_options()) -> [tr()] | tr() | tb_tree().
+-spec traceback(pred_name() | pred(tr()) | index() | tr(), tb_options()) -> [tr()] | tr() | tb_tree().
 traceback(Index, Options) when is_integer(Index) ->
     traceback(fun(#tr{index = I}) -> Index =:= I end, Options);
 traceback(T = #tr{}, Options) ->
     traceback(fun(Tr) -> Tr =:= T end, Options);
-traceback(PredF, Options) when is_function(PredF, 1) ->
-    [Result] = tracebacks(PredF, Options#{limit => 1}),
+traceback(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
+    [Result] = tracebacks(Pred, Options#{limit => 1}),
     Result.
 
 %% @doc Returns tracebacks of all matching traces from `tab()'.
 %%
 %% @see tracebacks/2
--spec tracebacks(pred(tr())) -> [[tr()]].
-tracebacks(PredF) ->
-    tracebacks(PredF, #{}).
+-spec tracebacks(pred_name() | pred(tr())) -> [[tr()]].
+tracebacks(Pred) ->
+    tracebacks(Pred, #{}).
 
 %% @doc Returns tracebacks of all matching traces from {@link tr_source()}.
--spec tracebacks(pred(tr()), tb_options()) -> [[tr()]] | [tr()] | [tb_tree()].
-tracebacks(PredF, Options) when is_map(Options) ->
+-spec tracebacks(pred_name() | pred(tr()), tb_options()) -> [[tr()]] | [tr()] | [tb_tree()].
+tracebacks(Pred, Options) when is_map(Options) ->
     Tab = tab(Options),
     Output = maps:get(output, Options, shortest),
     Format = maps:get(format, Options, list),
@@ -501,6 +508,7 @@ tracebacks(PredF, Options) when is_map(Options) ->
     InitialState = #{tbs => [], call_stacks => #{},
                      output => Output, format => Format,
                      count => 0, limit => Limit},
+    PredF = pred_fun(Pred),
     #{tbs := TBs} =
         foldl(fun(T, State) -> tb_step(PredF, T, State) end, InitialState, Tab),
     finalize_tracebacks(TBs, Output, Format, Options).
@@ -521,34 +529,35 @@ root({#tr{} = T, _}) -> T.
 %% Fails if no trace is matched.
 %%
 %% @see range/2
--spec range(pred(tr()) | index() | tr()) -> [tr()].
-range(PredF) ->
-    range(PredF, #{}).
+-spec range(pred_name() | pred(tr()) | index() | tr()) -> [tr()].
+range(Pred) ->
+    range(Pred, #{}).
 
 %% @doc Returns a list of traces from {@link tr_source()} between the first matched call and the corresponding return.
 %%
 %% Fails if no call is matched.
--spec range(pred(tr()) | index() | tr(), range_options()) -> [tr()].
+-spec range(pred_name() | pred(tr()) | index() | tr(), range_options()) -> [tr()].
 range(Index, Options) when is_integer(Index) ->
     range(fun(#tr{index = I}) -> Index =:= I end, Options);
 range(T = #tr{}, Options) ->
     range(fun(Tr) -> Tr =:= T end, Options);
-range(PredF, Options) when is_function(PredF, 1) ->
-    hd(ranges(PredF, Options)).
+range(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
+    hd(ranges(Pred, Options)).
 
 %% @doc Returns lists of traces from `tab()' between matched calls and corresponding returns.
 %%
 %% @see ranges/2
--spec ranges(pred(tr())) -> [[tr()]].
-ranges(PredF) ->
-    ranges(PredF, #{}).
+-spec ranges(pred_name() | pred(tr())) -> [[tr()]].
+ranges(Pred) ->
+    ranges(Pred, #{}).
 
 %% @doc Returns lists of traces from {@link tr_source()} between matched calls and corresponding returns.
--spec ranges(pred(tr()), range_options()) -> [[tr()]].
-ranges(PredF, Options) when is_map(Options) ->
+-spec ranges(pred_name() | pred(tr()), range_options()) -> [[tr()]].
+ranges(Pred, Options) when is_map(Options) ->
     Tab = tab(Options),
     Output = maps:get(output, Options, all),
     InitialState = maps:merge(#{traces => [], pid_states => #{}, max_depth => infinity}, Options),
+    PredF = pred_fun(Pred),
     FinalState = foldl(fun(T, S) -> range_step(PredF, T, S) end, InitialState, Tab),
     complete_ranges(FinalState, Output) ++ incomplete_ranges(FinalState, Output).
 
@@ -628,11 +637,73 @@ call_stat(KeyF, Options) ->
 
 %% API - utilities
 
+-spec compile_pred(pred_name(), binary()) -> pred(term()) | {error, already_exists}.
+compile_pred(Name, Source) when is_atom(Name) ->
+    case gen_server:call(?MODULE, {compile_pred, Name, Source}) of
+        {error, already_exists} = Error -> Error;
+        {error, Reason} -> error(Reason);
+        Pred -> Pred
+    end.
+
+-spec pred_fun(pred_name()) -> pred(term());
+              (pred(T)) -> pred(T).
+pred_fun(Name) when is_atom(Name) ->
+    case gen_server:call(?MODULE, {pred, Name}) of
+        {error, not_found} -> error(not_found, [Name]);
+        Pred -> Pred
+    end;
+pred_fun(F) when is_function(F, 1) ->
+    F.
+
+-spec pred_from_options(prev_next_options()) -> pred(tr()).
+pred_from_options(Options) ->
+    pred_fun(maps:get(pred, Options, fun(_) -> true end)).
+
+-spec preds() -> preds().
+preds() ->
+    gen_server:call(?MODULE, preds).
+
+-spec delete_pred(pred_name()) -> ok | {error, not_found}.
+delete_pred(Name) when is_atom(Name) ->
+    gen_server:call(?MODULE, {delete_pred, Name}).
+
+pred_module(Name) ->
+    list_to_atom("tr_compiled_pred_" ++ atom_to_list(Name)).
+
+parse_pred(Source) ->
+    {ok, Tokens, Line} = erl_scan:string(unicode:characters_to_list(Source)),
+    Form = case lists:last(Tokens) of
+               {dot, _} -> Tokens;
+               _ -> Tokens ++ [{dot, Line}]
+           end,
+    {ok, [{'fun', Anno, {clauses, Clauses}}]} = erl_parse:parse_exprs(Form),
+    [{clause, _, [_], _, _} | _] = Clauses,
+    {function, Anno, pred, 1, Clauses}.
+
+compile_pred_module(Mod, Source) ->
+    Anno = erl_anno:new(1),
+    Defaults = #{mfa => no_mfa, info => no_info},
+    Fields = [{record_field, Anno, {atom, Anno, Field},
+               erl_parse:abstract(maps:get(Field, Defaults, undefined))}
+              || Field <- record_info(fields, tr)],
+    Forms = [{attribute, Anno, module, Mod},
+             {attribute, Anno, export, [{pred, 1}]},
+             {attribute, Anno, record, {tr, Fields}},
+             parse_pred(Source)],
+    {ok, Mod, Beam} = compile:forms(Forms, [binary, return_errors]),
+    Beam.
+
+purge_pred(Name) ->
+    Mod = pred_module(Name),
+    code:purge(Mod),
+    code:delete(Mod),
+    code:purge(Mod).
+
 %% @doc Returns traces with `#tr.data' containing any values matching the provided predicate.
 %%
 %% The matching values can occur in (possibly nested) tuples, maps or lists.
--spec match_data(pred(term()), tr()) -> boolean().
-match_data(Pred, #tr{data = Data}) when is_function(Pred, 1) ->
+-spec match_data(pred_name() | pred(term()), tr()) -> boolean().
+match_data(Pred, #tr{data = Data}) ->
     match_val(Pred, Data).
 
 %% @doc Returns traces containing `DataVal' in `#tr.data'.
@@ -645,19 +716,22 @@ contains_data(DataVal, #tr{data = Data}) ->
 %% @doc Checks if `Val' contains any values matching the predicate `Pred'.
 %%
 %% The matching values can occur in (possibly nested) tuples, maps or lists.
--spec match_val(pred(T), T) -> boolean().
+-spec match_val(pred_name() | pred(term()), term()) -> boolean().
 match_val(Pred, Val) ->
+    match_val_fun(pred_fun(Pred), Val).
+
+match_val_fun(Pred, Val) ->
     case pred(Pred, Val) of
         true ->
             true;
         _ ->
             case Val of
                 [_|_] ->
-                    lists:any(fun(El) -> match_val(Pred, El) end, Val);
+                    lists:any(fun(El) -> match_val_fun(Pred, El) end, Val);
                 _ when is_tuple(Val) ->
-                    match_val(Pred, tuple_to_list(Val));
+                    match_val_fun(Pred, tuple_to_list(Val));
                 #{} when map_size(Val) > 0 ->
-                    match_val(Pred, maps:to_list(Val));
+                    match_val_fun(Pred, maps:to_list(Val));
                 _ ->
                     false
             end
@@ -702,7 +776,7 @@ seq_next(#tr{index = Index, pid = Pid}) ->
 %% The traces can be filtered by the provided predicate.
 -spec next(index() | tr(), prev_next_options()) -> tr() | map().
 next(Index, Options) when is_integer(Index) ->
-    Pred = maps:get(pred, Options, fun(_) -> true end),
+    Pred = pred_from_options(Options),
     format_trace(next(Index, Pred, tab(Options)), Options);
 next(#tr{index = Index}, Options) ->
     next(Index, Options).
@@ -737,7 +811,7 @@ seq_prev(#tr{index = Index, pid = Pid}) ->
 %% The traces can be filtered by the provided predicate.
 -spec prev(index() | tr(), prev_next_options()) -> tr() | map().
 prev(Index, Options) when is_integer(Index) ->
-    Pred = maps:get(pred, Options, fun(_) -> true end),
+    Pred = pred_from_options(Options),
     format_trace(prev(Index, Pred, tab(Options)), Options);
 prev(#tr{index = Index}, Options) ->
     prev(Index, Options).
@@ -833,11 +907,12 @@ init(Opts) ->
     Limit = maps:get(limit, Opts, application:get_env(erlang_doctor, limit, infinity)),
     create_tab(Tab),
     {ok, #{tab => Tab, generation => make_ref(), limit => Limit,
-           trace => none, tracer_pid => none}}.
+           preds => #{}, trace => none, tracer_pid => none}}.
 
 %% @private
 -spec handle_call(any(), {pid(), any()}, state()) ->
-          {reply, ok | table() | table_info() | {ok, table()} | {error, any()}, state()}.
+          {reply, ok | table() | table_info() | preds() | pred(term()) |
+                  {ok, table()} | {error, any()}, state()}.
 handle_call({start_trace, call, Spec}, _From, State = #{trace := none, tracer_pid := none}) ->
     {reply, ok, start_trace(State, Spec)};
 handle_call({start_trace, call, _Spec}, _From, State = #{trace := none}) ->
@@ -851,6 +926,36 @@ handle_call({stop_trace, call}, _From, State = #{trace := #{}}) ->
 handle_call(clean, _From, State = #{tab := Tab}) ->
     ets:delete_all_objects(Tab),
     {reply, ok, State#{generation := make_ref()}};
+handle_call({compile_pred, Name, _Source}, _From, State = #{preds := Preds})
+  when is_map_key(Name, Preds) ->
+    {reply, {error, already_exists}, State};
+handle_call({compile_pred, Name, Source}, _From, State = #{preds := Preds}) ->
+    try
+        Mod = pred_module(Name),
+        Beam = compile_pred_module(Mod, Source),
+        code:load_binary(Mod, atom_to_list(Mod) ++ ".erl", Beam)
+    of
+        {module, Mod} -> {reply, fun Mod:pred/1, State#{preds := Preds#{Name => Source}}};
+        {error, _} = Error -> {reply, Error, State}
+    catch
+        error:Reason -> {reply, {error, Reason}, State}
+    end;
+handle_call({pred, Name}, _From, State = #{preds := Preds}) ->
+    case maps:is_key(Name, Preds) of
+        true ->
+            Mod = pred_module(Name),
+            {reply, fun Mod:pred/1, State};
+        false ->
+            {reply, {error, not_found}, State}
+    end;
+handle_call(preds, _From, State = #{preds := Preds}) ->
+    {reply, Preds, State};
+handle_call({delete_pred, Name}, _From, State = #{preds := Preds})
+  when is_map_key(Name, Preds) ->
+    purge_pred(Name),
+    {reply, ok, State#{preds := maps:remove(Name, Preds)}};
+handle_call({delete_pred, _Name}, _From, State) ->
+    {reply, {error, not_found}, State};
 handle_call({dump, File}, _From, State = #{tab := Tab}) ->
     Reply = ets:tab2file(Tab, File),
     {reply, Reply, State};
@@ -905,10 +1010,11 @@ handle_info(Msg, State) ->
 
 %% @private
 -spec terminate(any(), state()) -> ok.
-terminate(_Reason, #{trace := none}) ->
-    ok;
-terminate(_, State) ->
-    stop_trace(State),
+terminate(_Reason, State = #{preds := Preds}) ->
+    try stop_trace(State)
+    after
+        lists:foreach(fun purge_pred/1, maps:keys(Preds))
+    end,
     ok.
 
 %% @private

@@ -37,6 +37,7 @@ suite() ->
 groups() ->
     [{start_stop, [limit,
                    stop_while_tracing,
+                   stop_with_running_preds,
                    duplicates]},
      {trace, [restart_tracing,
               single_pid,
@@ -65,6 +66,8 @@ groups() ->
                   tb_root]},
      {util, [contains,
              match,
+             compile_pred,
+             named_preds,
              do,
              next,
              prev,
@@ -143,6 +146,26 @@ stop_while_tracing(_Config) ->
     [#tr{index = 1, event = call, mfa = MFA, data = [0]},
      #tr{index = 2, event = return, mfa = MFA, data = 1}] = tr:select(),
     tr:stop().
+
+stop_with_running_preds(_Config) ->
+    ok = application:start(erlang_doctor),
+    try
+        start_blocked_pred(on_stop),
+        start_blocked_pred(on_delete),
+        ok = tr:delete_pred(on_delete),
+        ?assertNot(code:is_loaded(tr_compiled_pred_on_delete)),
+        ?assertNot(erlang:check_old_code(tr_compiled_pred_on_delete))
+    after
+        ok = application:stop(erlang_doctor)
+    end,
+    ?assertNot(code:is_loaded(tr_compiled_pred_on_stop)),
+    ?assertNot(erlang:check_old_code(tr_compiled_pred_on_stop)).
+
+start_blocked_pred(Name) ->
+    Pred = tr:compile_pred(Name, <<"fun(P) -> P ! self(), receive after 5000 -> true end end">>),
+    Parent = self(),
+    Pid = spawn(fun() -> Pred(Parent) end),
+    receive Pid -> ok end.
 
 duplicates(_Config) ->
     {ok, Pid} = tr:start(),
@@ -400,6 +423,49 @@ match(_Config) ->
     ?assertMatch([#tr{index = 1, event = call, data = [3]},
                   #tr{index = 2, event = call, data = [2]}], Result),
     ?assertEqual(Result, tr:filter(fun(#tr{data = Data}) -> tr:match_val(Pred, Data) end)).
+
+compile_pred(_Config) ->
+    Calls = <<"fun(#tr{event = E}) -> E =:= call end">>,
+    Returns = <<"fun(#tr{event = E}) -> E =:= return end">>,
+    Invalid = <<"fun(_) -> Unbound end">>,
+
+    IsCall = tr:compile_pred(events, Calls),
+    ?assertEqual(IsCall, tr:pred_fun(events)),
+    ?assertEqual({error, already_exists}, tr:compile_pred(events, Returns)),
+    ?assertEqual({error, already_exists}, tr:compile_pred(events, Invalid)),
+    ?assertError(_, tr:compile_pred(invalid, Invalid)),
+    ok = tr:clean(),
+    ?assertEqual(#{events => Calls}, tr:preds()),
+    ?assertNot(IsCall(#tr{event = return})),
+
+    ok = tr:delete_pred(events),
+    ?assertError(not_found, tr:pred_fun(events)),
+    IsReturn = tr:compile_pred(events, Returns),
+    ?assert(IsReturn(#tr{event = return})),
+    ok = tr:delete_pred(events).
+
+named_preds(_Config) ->
+    [T1, T2 | _] = trace_fib3(),
+    Pred = tr:compile_pred(calls, <<"fun(#tr{event = call, data = [N]}) -> N > 1 end">>),
+    #{next_index := Next} = tr:table_info(),
+    ByName = #{pred => calls},
+
+    ?assertEqual([T1, T2], tr:filter(calls)),
+    ?assertEqual([T2, T1], tr:filter_prev(Next, ByName)),
+    ?assertEqual([T2], tr:filter_next(T1, ByName)),
+    ?assertEqual(T2, tr:prev(Next, ByName)),
+    ?assertEqual(T2, tr:next(T1, ByName)),
+
+    ?assertEqual(tr:range(Pred), tr:range(calls)),
+    ?assertEqual(tr:ranges(Pred), tr:ranges(calls)),
+    ?assertEqual(tr:traceback(Pred), tr:traceback(calls)),
+    ?assertEqual(tr:tracebacks(Pred), tr:tracebacks(calls)),
+    ok = tr:delete_pred(calls),
+
+    tr:compile_pred(two, <<"fun(N) -> N =:= 2 end">>),
+    ?assert(tr:match_data(two, T2)),
+    ?assert(tr:match_val(two, #{nested => [{1, 2}]})),
+    ok = tr:delete_pred(two).
 
 do(_Config) ->
     tr:trace([{?MODULE, fib, 1}]),
@@ -1068,7 +1134,7 @@ wait_and_reply(Sender) ->
     receive reply -> ok end,
     Sender ! {finished, self()}.
 
-log(#{msg := {Format, Args}, level := Level}, #{config := Pid}) ->
+log(#{msg := {Format, Args}, level := Level}, #{config := Pid}) when is_list(Format) ->
     Pid ! {Level, lists:flatten(io_lib:format(Format, Args))};
 log(_Event, _Config) ->
     ok.

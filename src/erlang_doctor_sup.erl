@@ -32,4 +32,4 @@ init([]) ->
 tr_spec() ->
     #{id => tr,
       start => {tr, start_link, []},
-      shutdown => brutal_kill}.
+      shutdown => infinity}.
