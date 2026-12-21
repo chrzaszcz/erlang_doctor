@@ -283,15 +283,19 @@
 -type tree_item() :: {acc_time(), call_tree_count(), tree()}.
 %% Function call tree with its accumulated time and number of repetitions.
 
--type preview_options() :: #{max_bytes => non_neg_integer()}.
+-type preview_options() :: #{max_bytes => pos_integer()}.
 %% `max_bytes' (default: 256, minimum: 3) limits the data preview size, in bytes.
 
 -type prev_next_options() :: #{tab => table(),
-                               pred => pred(tr())}.
+                               pred => pred(tr()),
+                               trace_format => record | map | preview,
+                               max_bytes => pos_integer()}.
 %% Options for obtaining previous and next traces.
 %%
-%% `tab' is the ETS table with traces (default: `trace').
-%% `pred' allows to filter the matching traces (default: allow any trace)
+%% `tab' is the ETS table with traces (default: `tab()').
+%% `pred' filters trace records before formatting (default: allow any trace).
+%% `trace_format' selects the result format: `record' (default), `map' or `preview'.
+%% `max_bytes' limits the data size for `preview' only (default: 256, minimum: 3).
 
 -export_type([tr/0, index/0, recipient/0]).
 
@@ -665,10 +669,10 @@ seq_next(#tr{index = Index, pid = Pid}) ->
 
 %% @doc Returns the next trace after the provided index or a trace record.
 %% The traces can be filtered by the provided predicate.
--spec next(index() | tr(), prev_next_options()) -> tr().
+-spec next(index() | tr(), prev_next_options()) -> tr() | map().
 next(Index, Options) when is_integer(Index) ->
     Pred = maps:get(pred, Options, fun(_) -> true end),
-    next(Index, Pred, tab(Options));
+    format_trace(next(Index, Pred, tab(Options)), Options);
 next(#tr{index = Index}, Options) ->
     next(Index, Options).
 
@@ -700,10 +704,10 @@ seq_prev(#tr{index = Index, pid = Pid}) ->
 
 %% @doc Returns the previous trace before the provided index or a trace record.
 %% The traces can be filtered by the provided predicate.
--spec prev(index() | tr(), prev_next_options()) -> tr().
+-spec prev(index() | tr(), prev_next_options()) -> tr() | map().
 prev(Index, Options) when is_integer(Index) ->
     Pred = maps:get(pred, Options, fun(_) -> true end),
-    prev(Index, Pred, tab(Options));
+    format_trace(prev(Index, Pred, tab(Options)), Options);
 prev(#tr{index = Index}, Options) ->
     prev(Index, Options).
 
@@ -717,6 +721,14 @@ prev(Index, Pred, Tab) ->
             end;
         _ ->
             error(not_found, [Index, Pred, Tab])
+    end.
+
+-spec format_trace(tr(), prev_next_options()) -> tr() | map().
+format_trace(Trace, Options) ->
+    case maps:get(trace_format, Options, record) of
+        record -> Trace;
+        map -> to_map(Trace);
+        preview -> to_preview(Trace, maps:with([max_bytes], Options))
     end.
 
 %% @doc Returns all module names for an application.

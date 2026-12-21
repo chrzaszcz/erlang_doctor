@@ -412,6 +412,7 @@ next(_Config) ->
     Pred = fun(#tr{pid = P, event = return}) -> P =/= P1 end,
     ?assertEqual(T4, tr:next(T1, #{pred => Pred})),
     ?assertEqual(T4, tr:next(1, #{pred => Pred})),
+    ?assertEqual(tr:to_map(T4), tr:next(T1, #{pred => Pred, trace_format => map})),
     ?assertError(not_found, tr:next(T4)).
 
 prev(_Config) ->
@@ -427,6 +428,8 @@ prev(_Config) ->
     Pred = fun(#tr{pid = P, event = call}) -> P =/= P2 end,
     ?assertEqual(T1, tr:prev(T4, #{pred => Pred})),
     ?assertEqual(T1, tr:prev(4, #{pred => Pred})),
+    ?assertMatch(#{index := 1, data := <<"...">>},
+                 tr:prev(4, #{pred => Pred, trace_format => preview, max_bytes => 3})),
     ?assertError(not_found, tr:prev(T1)).
 
 to_map(_Config) ->
