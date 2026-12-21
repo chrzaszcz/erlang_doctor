@@ -498,8 +498,9 @@ next(_Config) ->
     ?assertEqual(T4, tr:next(T1, #{pred => Pred})),
     ?assertEqual(T4, tr:next(1, #{pred => Pred})),
     ?assertEqual(tr:to_map(T4), tr:next(T1, #{pred => Pred, trace_format => map})),
-    ?assertEqual([T2, T3], tr:filter_next(T1, #{limit => 2})),
-    ?assertEqual([T4], tr:filter_next(1, #{pred => Pred, limit => 1})),
+    ?assertEqual([T2, T3], tr:filter_next(T1, #{max_returned => 2})),
+    ?assertEqual([T4], tr:filter_next(1, #{pred => Pred, max_returned => 1})),
+    ?assertEqual([], tr:filter_next(1, #{pred => Pred, max_scanned => 2})),
     ?assertError(not_found, tr:next(T4)).
 
 prev(_Config) ->
@@ -519,7 +520,8 @@ prev(_Config) ->
                  tr:prev(4, #{pred => Pred, trace_format => preview, max_bytes => 3})),
     ?assertEqual([T3, T2, T1], tr:filter_prev(4, #{})),
     ?assertEqual([tr:to_preview(T1)], tr:filter_prev(T4, #{pred => Pred, trace_format => preview})),
-    ?assertEqual([], tr:filter_prev(T1, #{limit => 1})),
+    ?assertEqual([], tr:filter_prev(T4, #{pred => Pred, max_scanned => 2, max_returned => 1})),
+    ?assertEqual([], tr:filter_prev(T1, #{max_returned => 1})),
     ?assertError(not_found, tr:prev(T1)).
 
 to_map(_Config) ->

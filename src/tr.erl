@@ -294,7 +294,8 @@
 
 -type prev_next_options() :: #{tab => table(),
                                pred => pred_name() | pred(tr()),
-                               limit => limit(),
+                               max_scanned => limit(),
+                               max_returned => limit(),
                                trace_format => record | map | preview,
                                max_bytes => pos_integer()}.
 %% Options for obtaining previous and next traces.
@@ -445,27 +446,33 @@ filter(Pred, Tab) ->
 
 -spec filter_prev(index() | tr(), prev_next_options()) -> [tr() | map()].
 filter_prev(From, Options) ->
-    filter_from(fun prev/3, From, Options).
+    filter_from(fun ets:prev/2, From, Options).
 
 -spec filter_next(index() | tr(), prev_next_options()) -> [tr() | map()].
 filter_next(From, Options) ->
-    filter_from(fun next/3, From, Options).
+    filter_from(fun ets:next/2, From, Options).
 
-filter_from(F, #tr{index = Index}, Options) ->
-    filter_from(F, Index, Options);
-filter_from(F, Index, Options) when is_integer(Index) ->
-    Tab = tab(Options),
-    Pred = pred_from_options(Options),
-    filter_from(fun(I) -> F(I, Pred, Tab) end, Index, Options, 0, []).
+filter_from(Step, #tr{index = Index}, Options) ->
+    filter_from(Step, Index, Options);
+filter_from(Step, Index, Options) when is_integer(Index) ->
+    Opts = Options#{tab => tab(Options), pred => pred_from_options(Options)},
+    filter_from(Step, Index, Opts, 0, 0, []).
 
-filter_from(_, _, #{limit := Count}, Count, Acc) ->
+filter_from(_, _, #{max_scanned := N}, N, _, Acc) ->
     lists:reverse(Acc);
-filter_from(F, Index, Options, Count, Acc) ->
-    try F(Index) of
-        T = #tr{index = I} ->
-            filter_from(F, I, Options, Count + 1, [format_trace(T, Options) | Acc])
-    catch
-        error:not_found -> lists:reverse(Acc)
+filter_from(_, _, #{max_returned := N}, _, N, Acc) ->
+    lists:reverse(Acc);
+filter_from(Step, Index, Opts = #{tab := Tab, pred := Pred}, Scanned, Returned, Acc) ->
+    case ets:lookup(Tab, Step(Tab, Index)) of
+        [T = #tr{index = I}] ->
+            case pred(Pred, T) of
+                true ->
+                    filter_from(Step, I, Opts, Scanned + 1, Returned + 1, [format_trace(T, Opts) | Acc]);
+                _ ->
+                    filter_from(Step, I, Opts, Scanned + 1, Returned, Acc)
+            end;
+        [] ->
+            lists:reverse(Acc)
     end.
 
 %% @doc Returns traceback of the first matching trace from {@link tr_source()}.
