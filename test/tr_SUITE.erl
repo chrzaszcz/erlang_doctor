@@ -158,6 +158,7 @@ duplicates(_Config) ->
     ?assertExit(noproc, tr:stop()).
 
 restart_tracing(_Config) ->
+    #{tab := trace, generation := Gen, next_index := 1} = tr:table_info(),
     MFA = {?MODULE, fib, 1},
     ok = tr:trace([MFA], [self()]),
     fib(0),
@@ -168,7 +169,11 @@ restart_tracing(_Config) ->
     wait_for_traces(4),
     ok = tr:stop_tracing(),
     [#tr{index = 1, data = [0]}, #tr{index = 2, data = 0},
-     #tr{index = 3, data = [1]}, #tr{index = 4, data = 1}] = tr:select().
+     #tr{index = 3, data = [1]}, #tr{index = 4, data = 1}] = tr:select(),
+    #{generation := Gen, next_index := 5} = tr:table_info(),
+    ok = tr:clean(),
+    #{generation := NewGen, next_index := 1} = tr:table_info(),
+    ?assertNotEqual(Gen, NewGen).
 
 single_pid(_Config) ->
     Pid = spawn_link(fun ?MODULE:async_factorial/0),

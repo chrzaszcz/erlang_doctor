@@ -12,6 +12,7 @@
          stop_tracing/0,
          stop/0,
          tab/0,
+         table_info/0,
          set_tab/1,
          load/1,
          dump/1,
@@ -43,8 +44,7 @@
          mfargs/2,
          ts/1,
          to_map/1,
-         to_preview/1, to_preview/2,
-         next_index/1]).
+         to_preview/1, to_preview/2]).
 
 %% gen_server callbacks
 -export([init/1,
@@ -99,6 +99,7 @@
 -type limit() :: pos_integer() | infinity. % Maximum number of items.
 -type index() :: pos_integer(). % Unique, auto-incremented identifier of a {@link tr()} record.
 -type table() :: atom(). % ETS table name.
+-type table_info() :: #{tab := table(), generation := reference(), next_index := index()}.
 -type mfargs() :: {module(), atom(), list()}. % Module, function and arguments.
 
 -type init_options() :: #{tab => table(), limit => limit()}.
@@ -108,6 +109,7 @@
 %% When size of `tab' reaches the optional `limit', tracing is stopped.
 
 -type state() :: #{tab := table(),
+                   generation := reference(),
                    limit := limit(),
                    trace := none | trace_spec(),
                    tracer_pid := none | pid()}.
@@ -370,6 +372,10 @@ stop() ->
 -spec tab() -> table().
 tab() ->
     gen_server:call(?MODULE, get_tab).
+
+-spec table_info() -> table_info().
+table_info() ->
+    gen_server:call(?MODULE, table_info).
 
 %% @doc Sets a new ETS table for collecting traces, creating it if it doesn't exist.
 -spec set_tab(table()) -> ok.
@@ -817,14 +823,6 @@ limit_preview_bytes(Bin, MaxBytes) ->
 enumerate(List) ->
     lists:zip(lists:seq(1, length(List)), List).
 
-%% @doc Returns the next available trace index in the given table.
--spec next_index(table()) -> index().
-next_index(Tab) ->
-    case ets:last(Tab) of
-        I when is_integer(I) -> I + 1;
-        _ -> 1
-    end.
-
 %% gen_server callbacks
 
 %% @private
@@ -834,10 +832,12 @@ init(Opts) ->
     Tab = maps:get(tab, Opts, default_tab()),
     Limit = maps:get(limit, Opts, application:get_env(erlang_doctor, limit, infinity)),
     create_tab(Tab),
-    {ok, #{tab => Tab, limit => Limit, trace => none, tracer_pid => none}}.
+    {ok, #{tab => Tab, generation => make_ref(), limit => Limit,
+           trace => none, tracer_pid => none}}.
 
 %% @private
--spec handle_call(any(), {pid(), any()}, state()) -> {reply, ok | {error, atom()}, state()}.
+-spec handle_call(any(), {pid(), any()}, state()) ->
+          {reply, ok | table() | table_info() | {ok, table()} | {error, any()}, state()}.
 handle_call({start_trace, call, Spec}, _From, State = #{trace := none, tracer_pid := none}) ->
     {reply, ok, start_trace(State, Spec)};
 handle_call({start_trace, call, _Spec}, _From, State = #{trace := none}) ->
@@ -850,7 +850,7 @@ handle_call({stop_trace, call}, _From, State = #{trace := #{}}) ->
     {reply, ok, stop_trace(State)};
 handle_call(clean, _From, State = #{tab := Tab}) ->
     ets:delete_all_objects(Tab),
-    {reply, ok, State};
+    {reply, ok, State#{generation := make_ref()}};
 handle_call({dump, File}, _From, State = #{tab := Tab}) ->
     Reply = ets:tab2file(Tab, File),
     {reply, Reply, State};
@@ -866,18 +866,24 @@ handle_call({load, File}, _From, State) ->
             {error, {non_empty_trace_table, Tab}}
     end,
     NewState = case Reply of
-                   {ok, NewTab} -> State#{tab := NewTab};
+                   {ok, NewTab} -> State#{tab := NewTab, generation := make_ref()};
                    _ -> State
                end,
     {reply, Reply, NewState};
 handle_call(get_tab, _From, State = #{tab := Tab}) ->
     {reply, Tab, State};
-handle_call({set_tab, NewTab}, _From, State) ->
+handle_call(table_info, _From, State = #{tab := Tab, generation := Gen}) ->
+    {reply, #{tab => Tab, generation => Gen, next_index => index(Tab)}, State};
+handle_call({set_tab, NewTab}, _From, State = #{tab := Tab}) ->
     case ets:info(NewTab) of
         undefined -> create_tab(NewTab);
         [_|_] -> ok
     end,
-    {reply, ok, State#{tab := NewTab}};
+    NewState = case NewTab of
+                   Tab -> State;
+                   _ -> State#{tab := NewTab, generation := make_ref()}
+               end,
+    {reply, ok, NewState};
 handle_call(Req, From, State) ->
     logger:error("Unexpected call ~p from ~p.", [Req, From]),
     {reply, ok, State}.
@@ -927,6 +933,12 @@ filter_trace(F, T, State) ->
     case pred(F, T) of
         true -> [T | State];
         _ -> State
+    end.
+
+index(Tab) ->
+    case ets:last(Tab) of
+        I when is_integer(I) -> I + 1;
+        _ -> 1
     end.
 
 -spec start_trace(state(), trace_spec()) -> state().
@@ -1024,7 +1036,7 @@ trace_pattern_and_opts({{_M, _F, _A} = MFA, Opts}) -> {MFA, Opts}.
 -spec start_tracer_loop(state(), trace_spec()) -> no_return().
 start_tracer_loop(#{tab := Tab, limit := Limit}, Spec) ->
     PidsTab = setup_msg_tracing(Spec),
-    loop(Tab, next_index(Tab), Limit, PidsTab).
+    loop(Tab, index(Tab), Limit, PidsTab).
 
 -spec loop(table(), index(), limit(), traced_pids_tab()) -> no_return().
 loop(_Tab, Index, Limit, _PidsTab) when Index > Limit ->
