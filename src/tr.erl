@@ -870,7 +870,7 @@ to_map(#tr{} = Tr) ->
     maps:from_list(lists:map(fun ({Index, Field}) -> {Field, element(Index, Tr)} end, IndexedFields)).
 
 %% @doc Returns a trace map without the record tag. PIDs, the RFC 3339 timestamp
-%% and the printable data preview are UTF-8 binaries. The data preview
+%% and the pretty-printed data preview are UTF-8 binaries. The data preview
 %% occupies at most 256 bytes.
 %% @see to_preview/2
 -spec to_preview(tr()) -> map().
@@ -895,7 +895,7 @@ preview_info(Info) -> Info.
 
 preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= 3 ->
     %% A fixed print depth would truncate long binaries even with a larger budget.
-    Text = io_lib:format("~0tp", [Data], [{chars_limit, MaxBytes}]),
+    Text = io_lib:format("~tp", [Data], [{chars_limit, MaxBytes}]),
     Preview = limit_preview_bytes(unicode:characters_to_binary(Text), MaxBytes),
     binary:copy(Preview).
 

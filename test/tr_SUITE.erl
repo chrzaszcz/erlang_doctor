@@ -552,6 +552,8 @@ to_preview(_Config) ->
                    data => <<"\"café noir\""/utf8>>, ts => Timestamp, info => no_info}, Full),
     Send = Trace#tr{event = send, info = {list_to_pid("<0.115.0>"), false}},
     ?assertMatch(#{pid := Pid, info := {<<"<0.115.0>">>, false}}, tr:to_preview(Send)),
+    #{data := Pretty} = tr:to_preview(Trace#tr{data = lists:seq(1, 40)}),
+    ?assertNotEqual(nomatch, binary:match(Pretty, <<"\n">>)),
     ?assertError(function_clause, tr:to_preview(Trace, #{max_bytes => 2})),
     ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, #{max_bytes => 3})),
     %% The byte limit cuts through é, so the preview ends before it.
