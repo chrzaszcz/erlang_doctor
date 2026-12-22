@@ -869,8 +869,8 @@ to_map(#tr{} = Tr) ->
     IndexedFields = enumerate([record | record_info(fields, tr)]),
     maps:from_list(lists:map(fun ({Index, Field}) -> {Field, element(Index, Tr)} end, IndexedFields)).
 
-%% @doc Returns a trace map without the record tag, with an RFC 3339 timestamp
-%% and a printable data preview. Both are UTF-8 binaries. The data preview
+%% @doc Returns a trace map without the record tag. PIDs, the RFC 3339 timestamp
+%% and the printable data preview are UTF-8 binaries. The data preview
 %% occupies at most 256 bytes.
 %% @see to_preview/2
 -spec to_preview(tr()) -> map().
@@ -880,10 +880,18 @@ to_preview(Tr) ->
 %% @doc Like `to_preview/1', with a configurable byte limit for the data field.
 %% `max_bytes' must be an integer of at least 3 to leave room for `...'.
 -spec to_preview(tr(), preview_options()) -> map().
-to_preview(#tr{data = Data} = Tr, Options) ->
+to_preview(#tr{} = Tr, Options) ->
     MaxBytes = maps:get(max_bytes, Options, 256),
-    Map = maps:remove(record, to_map(Tr)),
-    Map#{data := preview_data(Data, MaxBytes), ts := list_to_binary(ts(Tr))}.
+    #{index => Tr#tr.index,
+      pid => list_to_binary(pid_to_list(Tr#tr.pid)),
+      event => Tr#tr.event,
+      mfa => Tr#tr.mfa,
+      data => preview_data(Tr#tr.data, MaxBytes),
+      ts => list_to_binary(ts(Tr)),
+      info => preview_info(Tr#tr.info)}.
+
+preview_info({Pid, Exists}) when is_pid(Pid) -> {list_to_binary(pid_to_list(Pid)), Exists};
+preview_info(Info) -> Info.
 
 preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= 3 ->
     %% A fixed print depth would truncate long binaries even with a larger budget.

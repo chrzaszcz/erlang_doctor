@@ -547,7 +547,11 @@ to_preview(_Config) ->
     Trace = #tr{index = 1, pid = self(), event = recv, data = "café noir", ts = 1},
     Timestamp = list_to_binary(tr:ts(Trace)),
     Full = tr:to_preview(Trace),
-    ?assertMatch(#{data := <<"\"café noir\""/utf8>>, ts := Timestamp}, Full),
+    Pid = list_to_binary(pid_to_list(self())),
+    ?assertEqual(#{index => 1, pid => Pid, event => recv, mfa => no_mfa,
+                   data => <<"\"café noir\""/utf8>>, ts => Timestamp, info => no_info}, Full),
+    Send = Trace#tr{event = send, info = {list_to_pid("<0.115.0>"), false}},
+    ?assertMatch(#{pid := Pid, info := {<<"<0.115.0>">>, false}}, tr:to_preview(Send)),
     ?assertError(function_clause, tr:to_preview(Trace, #{max_bytes => 2})),
     ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, #{max_bytes => 3})),
     %% The byte limit cuts through é, so the preview ends before it.
