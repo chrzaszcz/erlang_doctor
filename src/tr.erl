@@ -38,14 +38,14 @@
 -export([match_data/2, contains_data/2, contains_val/2, match_val/2,
          compile_pred/2, pred_fun/1, preds/0, delete_pred/1,
          do/1,
-         lookup/1,
+         lookup/1, lookup/2,
          next/1, seq_next/1, next/2, prev/1, seq_prev/1, prev/2,
          app_modules/1,
          mfarity/1,
          mfargs/2,
          ts/1,
          to_map/1,
-         to_preview/1, to_preview/2]).
+         to_preview/2]).
 
 %% gen_server callbacks
 -export([init/1,
@@ -289,21 +289,26 @@
 -type tree_item() :: {acc_time(), call_tree_count(), tree()}.
 %% Function call tree with its accumulated time and number of repetitions.
 
--type preview_options() :: #{max_bytes => pos_integer()}.
-%% `max_bytes' (default: 256, minimum: 3) limits the data preview size, in bytes.
+-type trace_format() :: record | map | {preview, pos_integer()}.
+%% `{preview, MaxBytes}' limits the UTF-8 data preview to MaxBytes bytes (minimum: 3).
+
+-type lookup_options() :: #{tab => table(),
+                            trace_format => trace_format()}.
 
 -type prev_next_options() :: #{tab => table(),
                                pred => pred_name() | pred(tr()),
-                               max_scanned => limit(),
-                               max_returned => limit(),
-                               trace_format => record | map | preview,
-                               max_bytes => pos_integer()}.
+                               trace_format => trace_format()}.
 %% Options for obtaining previous and next traces.
 %%
 %% `tab' is the ETS table with traces (default: `tab()').
 %% `pred' filters trace records before formatting (default: allow any trace).
-%% `trace_format' selects the result format: `record' (default), `map' or `preview'.
-%% `max_bytes' limits the data size for `preview' only (default: 256, minimum: 3).
+%% `trace_format' selects the result format (default: `record'). See {@link trace_format()}.
+
+-type filter_prev_next_options() :: #{tab => table(),
+                                      pred => pred_name() | pred(tr()),
+                                      max_scanned => limit(),
+                                      max_returned => limit(),
+                                      trace_format => trace_format()}.
 
 -export_type([tr/0, index/0, recipient/0]).
 
@@ -444,11 +449,11 @@ filter(Pred, Tab) ->
     Traces = foldl(fun(Tr, State) -> filter_trace(F, Tr, State) end, [], Tab),
     lists:reverse(Traces).
 
--spec filter_prev(index() | tr(), prev_next_options()) -> [tr() | map()].
+-spec filter_prev(index() | tr(), filter_prev_next_options()) -> [tr() | map()].
 filter_prev(From, Options) ->
     filter_from(fun ets:prev/2, From, Options).
 
--spec filter_next(index() | tr(), prev_next_options()) -> [tr() | map()].
+-spec filter_next(index() | tr(), filter_prev_next_options()) -> [tr() | map()].
 filter_next(From, Options) ->
     filter_from(fun ets:next/2, From, Options).
 
@@ -662,7 +667,7 @@ pred_fun(Name) when is_atom(Name) ->
 pred_fun(F) when is_function(F, 1) ->
     F.
 
--spec pred_from_options(prev_next_options()) -> pred(tr()).
+-spec pred_from_options(prev_next_options() | filter_prev_next_options()) -> pred(tr()).
 pred_from_options(Options) ->
     pred_fun(maps:get(pred, Options, fun(_) -> true end)).
 
@@ -762,8 +767,12 @@ do(#tr{event = call, mfa = {M, F, Arity}, data = Args}) when length(Args) =:= Ar
 %% @doc Returns the {@link tr()} record from `tab()' for an index.
 -spec lookup(index()) -> tr().
 lookup(Index) when is_integer(Index) ->
-    [T] = ets:lookup(tab(), Index),
-    T.
+    lookup(Index, #{}).
+
+-spec lookup(index(), lookup_options()) -> tr() | map().
+lookup(Index, Options) when is_integer(Index) ->
+    [T] = ets:lookup(tab(Options), Index),
+    format_trace(T, Options).
 
 %% Returns the next trace after the provided index or a trace record.
 -spec next(index() | tr()) -> tr().
@@ -835,12 +844,12 @@ prev(Index, Pred, Tab) ->
             error(not_found, [Index, Pred, Tab])
     end.
 
--spec format_trace(tr(), prev_next_options()) -> tr() | map().
+-spec format_trace(tr(), lookup_options() | prev_next_options() | filter_prev_next_options()) -> tr() | map().
 format_trace(Trace, Options) ->
     case maps:get(trace_format, Options, record) of
         record -> Trace;
         map -> to_map(Trace);
-        preview -> to_preview(Trace, maps:with([max_bytes], Options))
+        {preview, MaxBytes} when is_integer(MaxBytes), MaxBytes >= 3 -> to_preview(Trace, MaxBytes)
     end.
 
 %% @doc Returns all module names for an application.
@@ -871,17 +880,9 @@ to_map(#tr{} = Tr) ->
 
 %% @doc Returns a trace map without the record tag. PIDs, the RFC 3339 timestamp
 %% and the pretty-printed data preview are UTF-8 binaries. The data preview
-%% occupies at most 256 bytes.
-%% @see to_preview/2
--spec to_preview(tr()) -> map().
-to_preview(Tr) ->
-    to_preview(Tr, #{}).
-
-%% @doc Like `to_preview/1', with a configurable byte limit for the data field.
-%% `max_bytes' must be an integer of at least 3 to leave room for `...'.
--spec to_preview(tr(), preview_options()) -> map().
-to_preview(#tr{} = Tr, Options) ->
-    MaxBytes = maps:get(max_bytes, Options, 256),
+%% occupies at most MaxBytes bytes (minimum: 3).
+-spec to_preview(tr(), pos_integer()) -> map().
+to_preview(#tr{} = Tr, MaxBytes) ->
     #{index => Tr#tr.index,
       pid => list_to_binary(pid_to_list(Tr#tr.pid)),
       event => Tr#tr.event,

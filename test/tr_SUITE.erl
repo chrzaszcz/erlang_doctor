@@ -69,6 +69,7 @@ groups() ->
              compile_pred,
              named_preds,
              do,
+             lookup,
              next,
              prev,
              to_map,
@@ -484,6 +485,14 @@ do(_Config) ->
     1 = tr:do(1),
     0 = tr:do(4).
 
+lookup(_Config) ->
+    trace_interleaved(),
+    T = tr:lookup(1),
+    ?assertEqual(tr:to_map(T), tr:lookup(1, #{trace_format => map})),
+    ?assertEqual(tr:to_preview(T, 64), tr:lookup(1, #{trace_format => {preview, 64}})),
+    [?assertError({case_clause, Format}, tr:lookup(1, #{trace_format => Format}))
+     || Format <- [preview, {preview, infinity}, {preview, 2}]].
+
 next(_Config) ->
     {P1, P2} = trace_interleaved(),
     [T1 = #tr{index = 1, pid = P1, event = call},
@@ -517,9 +526,9 @@ prev(_Config) ->
     ?assertEqual(T1, tr:prev(T4, #{pred => Pred})),
     ?assertEqual(T1, tr:prev(4, #{pred => Pred})),
     ?assertMatch(#{index := 1, data := <<"...">>},
-                 tr:prev(4, #{pred => Pred, trace_format => preview, max_bytes => 3})),
+                 tr:prev(4, #{pred => Pred, trace_format => {preview, 3}})),
     ?assertEqual([T3, T2, T1], tr:filter_prev(4, #{})),
-    ?assertEqual([tr:to_preview(T1)], tr:filter_prev(T4, #{pred => Pred, trace_format => preview})),
+    ?assertEqual([tr:to_preview(T1, 64)], tr:filter_prev(T4, #{pred => Pred, trace_format => {preview, 64}})),
     ?assertEqual([], tr:filter_prev(T4, #{pred => Pred, max_scanned => 2, max_returned => 1})),
     ?assertEqual([], tr:filter_prev(T1, #{max_returned => 1})),
     ?assertError(not_found, tr:prev(T1)).
@@ -546,19 +555,18 @@ to_map(_Config) ->
 to_preview(_Config) ->
     Trace = #tr{index = 1, pid = self(), event = recv, data = "café noir", ts = 1},
     Timestamp = list_to_binary(tr:ts(Trace)),
-    Full = tr:to_preview(Trace),
+    Full = tr:to_preview(Trace, 20),
     Pid = list_to_binary(pid_to_list(self())),
     ?assertEqual(#{index => 1, pid => Pid, event => recv, mfa => no_mfa,
                    data => <<"\"café noir\""/utf8>>, ts => Timestamp, info => no_info}, Full),
     Send = Trace#tr{event = send, info = {list_to_pid("<0.115.0>"), false}},
-    ?assertMatch(#{pid := Pid, info := {<<"<0.115.0>">>, false}}, tr:to_preview(Send)),
-    #{data := Pretty} = tr:to_preview(Trace#tr{data = lists:seq(1, 40)}),
+    ?assertMatch(#{pid := Pid, info := {<<"<0.115.0>">>, false}}, tr:to_preview(Send, 20)),
+    #{data := Pretty} = tr:to_preview(Trace#tr{data = lists:seq(1, 40)}, 256),
     ?assertNotEqual(nomatch, binary:match(Pretty, <<"\n">>)),
-    ?assertError(function_clause, tr:to_preview(Trace, #{max_bytes => 2})),
-    ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, #{max_bytes => 3})),
+    ?assertError(function_clause, tr:to_preview(Trace, 2)),
+    ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, 3)),
     %% The byte limit cuts through é, so the preview ends before it.
-    ?assertMatch(#{data := <<"\"caf...">>}, tr:to_preview(Trace, #{max_bytes => 8})),
-    ?assertEqual(Full, tr:to_preview(Trace, #{max_bytes => 20})).
+    ?assertMatch(#{data := <<"\"caf...">>}, tr:to_preview(Trace, 8)).
 
 single_tb(_Config) ->
     tr:trace([{?MODULE, fib, 1}]),
