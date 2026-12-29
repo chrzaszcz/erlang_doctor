@@ -315,8 +315,8 @@
 
 -type filter_prev_next_options() :: #{tab => table(),
                                       pred => pred_name() | pred(tr()),
-                                      max_scanned => limit(),
-                                      max_returned => limit(),
+                                      max_scanned => 0 | limit(),
+                                      max_returned => 0 | limit(),
                                       trace_format => trace_format()}.
 
 -export_type([tr/0, index/0, recipient/0]).
@@ -460,34 +460,35 @@ filter(Pred, Tab) ->
 
 -spec filter_prev(index() | tr(), filter_prev_next_options()) -> [tr() | map()].
 filter_prev(From, Options) ->
-    filter_from(fun ets:prev/2, From, Options).
+    filter_from(desc, From, Options).
 
 -spec filter_next(index() | tr(), filter_prev_next_options()) -> [tr() | map()].
 filter_next(From, Options) ->
-    filter_from(fun ets:next/2, From, Options).
+    filter_from(asc, From, Options).
 
-filter_from(Step, #tr{index = Index}, Options) ->
-    filter_from(Step, Index, Options);
-filter_from(Step, Index, Options) when is_integer(Index) ->
-    Opts = Options#{tab => tab(Options), pred => pred_from_options(Options)},
-    filter_from(Step, Index, Opts, 0, 0, []).
+filter_from(Dir, #tr{index = Index}, Options) ->
+    filter_from(Dir, Index, Options);
+filter_from(_, _, #{max_scanned := 0}) -> [];
+filter_from(_, _, #{max_returned := 0}) -> [];
+filter_from(Dir, Index, Options) when is_integer(Index) ->
+    Tab = tab(Options),
+    Opts = Options#{pred => pred_from_options(Options)},
+    State = #{index => Index, scanned => 0, returned => 0, traces => []},
+    Filter = fun(T, S) -> filter_step(T, Opts, S) end,
+    F = fun(S) -> fold_step(Filter, Tab, Dir, S) end,
+    #{traces := Traces} = fold(F, fold_next(Tab, Dir, State)),
+    lists:reverse(Traces).
 
-filter_from(_, _, #{max_scanned := N}, N, _, Acc) ->
-    lists:reverse(Acc);
-filter_from(_, _, #{max_returned := N}, _, N, Acc) ->
-    lists:reverse(Acc);
-filter_from(Step, Index, Opts = #{tab := Tab, pred := Pred}, Scanned, Returned, Acc) ->
-    case ets:lookup(Tab, Step(Tab, Index)) of
-        [T = #tr{index = I}] ->
-            case pred(Pred, T) of
-                true ->
-                    filter_from(Step, I, Opts, Scanned + 1, Returned + 1, [format_trace(T, Opts) | Acc]);
-                _ ->
-                    filter_from(Step, I, Opts, Scanned + 1, Returned, Acc)
-            end;
-        [] ->
-            lists:reverse(Acc)
-    end.
+filter_step(T, Opts = #{pred := Pred}, State = #{scanned := Scanned, returned := N, traces := Traces}) ->
+    NewState = case pred(Pred, T) of
+                   true -> State#{returned := N + 1, traces := [format_trace(T, Opts) | Traces]};
+                   _ -> State
+               end,
+    filter_limits(Opts, NewState#{scanned := Scanned + 1}).
+
+filter_limits(#{max_scanned := N}, State = #{scanned := N}) -> {stop, State};
+filter_limits(#{max_returned := N}, State = #{returned := N}) -> {stop, State};
+filter_limits(_, State) -> {continue, State}.
 
 %% @doc Returns traceback of the first matching trace from {@link tr_source()}.
 %%
@@ -505,24 +506,25 @@ traceback(Pred) ->
 %% The `limit' option does not apply.
 -spec traceback(index() | tr(), traceback_options()) -> [tr() | map()] | tr() | map();
                (pred_name() | pred(tr()), tb_options()) -> [tr()] | tr() | tb_tree().
+traceback(Index, Options = #{tab := Ts}) when is_integer(Index), is_list(Ts) ->
+    traceback(fun(#tr{index = I}) -> Index =:= I end, Options);
+traceback(T = #tr{}, Options = #{tab := Ts}) when is_list(Ts) ->
+    traceback(fun(Tr) -> Tr =:= T end, Options);
 traceback(From, Opts) when is_integer(From); is_record(From, tr) ->
+    Tab = tab(Opts),
+    T = lookup_trace(From, Tab),
     Options = maps:merge(#{format => list, order => top_down}, Opts),
-    {T, Source} = tb_start(From, tab(Options)),
-    Start = case T#tr.event of
-                call -> {T, Source};
-                _ -> tb_prev(T, Source)
-            end,
-    Calls = collect_tb_calls(Start, Options, 0, 0, []),
-    case Options of
-        #{format := root} ->
-            [Root] = Calls,
-            format_trace(Root, Options);
-        #{format := list, order := top_down} -> lists:reverse(Calls);
-        #{format := list, order := bottom_up} -> Calls
-    end;
+    format_traceback(collect_tb_calls(T, Tab, Options), Options);
 traceback(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
     [Result] = tracebacks(Pred, Options#{limit => 1}),
     Result.
+
+format_traceback(#{calls := [Root]}, #{format := root} = Options) ->
+    format_trace(Root, Options);
+format_traceback(#{calls := Calls}, #{format := list, order := top_down}) ->
+    lists:reverse(Calls);
+format_traceback(#{calls := Calls}, #{format := list, order := bottom_up}) ->
+    Calls.
 
 %% @doc Returns tracebacks of all matching traces from `tab()'.
 %%
@@ -570,10 +572,19 @@ range(Pred) ->
 %%
 %% Fails if no call is matched.
 -spec range(pred_name() | pred(tr()) | index() | tr(), range_options()) -> [tr()].
-range(Index, Options) when is_integer(Index) ->
+range(Index, Options = #{tab := Ts}) when is_integer(Index), is_list(Ts) ->
     range(fun(#tr{index = I}) -> Index =:= I end, Options);
-range(T = #tr{}, Options) ->
+range(T = #tr{}, Options = #{tab := Ts}) when is_list(Ts) ->
     range(fun(Tr) -> Tr =:= T end, Options);
+range(From, Options) when is_integer(From); is_record(From, tr) ->
+    Tab = tab(Options),
+    #tr{event = call, index = Index, pid = Pid} = lookup_trace(From, Tab),
+    MaxDepth = maps:get(max_depth, Options, infinity),
+    Output = maps:get(output, Options, all),
+    State = #{index => Index, pid => Pid, depth => 0, traces => []},
+    Step = fun(T, S) -> single_range_step(T, MaxDepth, S) end,
+    F = fun(S) -> fold_step(Step, Tab, asc, S) end,
+    range_result(fold(F, State), Output);
 range(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
     hd(ranges(Pred, Options)).
 
@@ -1261,39 +1272,31 @@ stop_skipping_messages(Pid, PidsTab) ->
 
 %% Filter tracebacks
 
-tb_start(T = #tr{index = I}, Tab) ->
-    {T, _} = tb_start(I, Tab);
-tb_start(I, Traces) when is_list(Traces) ->
-    {Before, [T | _]} = lists:splitwith(fun(#tr{index = J}) -> I =/= J end, Traces),
-    {T, lists:reverse(Before)};
-tb_start(I, Tab) ->
-    {lookup(I, #{tab => Tab}), Tab}.
+collect_tb_calls(T, Tab, Options) ->
+    State0 = #{index => T#tr.index, pid => T#tr.pid, depth => 0, acc_depth => 0, calls => []},
+    Step = fun(Tr, S) -> traceback_step(Tr, Options, S) end,
+    State = case T#tr.event of
+                call -> State0;
+                _ -> fold_next(Tab, desc, State0)
+            end,
+    F = fun(S) -> fold_step(Step, Tab, desc, S) end,
+    fold(F, State).
 
-collect_tb_calls(none, _, _, _, Acc) -> Acc;
-collect_tb_calls({T = #tr{event = call}, Source}, Options, Depth, Depth, Acc) ->
+traceback_step(#tr{pid = P}, _, State = #{pid := Pid}) when P =/= Pid ->
+    {continue, State};
+traceback_step(T = #tr{event = call}, Options, State = #{depth := Depth, acc_depth := Depth, calls := Acc}) ->
     Calls = case Options of
                 #{format := root} -> [T];
                 #{format := list} -> [format_trace(T, Options) | Acc]
             end,
-    NewDepth = Depth + 1,
+    NewDepth = update_depth(Depth, call),
+    NewState = State#{depth := NewDepth, acc_depth := NewDepth, calls := Calls},
     case Options of
-        #{max_depth := NewDepth} -> Calls;
-        _ -> collect_tb_calls(tb_prev(T, Source), Options, NewDepth, NewDepth, Calls)
+        #{max_depth := NewDepth} -> {stop, NewState};
+        _ -> {continue, NewState}
     end;
-collect_tb_calls({T = #tr{event = Event}, Source}, Options, Depth, AccDepth, Acc) ->
-    NewDepth = if ?is_return(Event) -> Depth - 1;
-                  Event =:= call -> Depth + 1;
-                  ?is_msg(Event) -> Depth
-               end,
-    collect_tb_calls(tb_prev(T, Source), Options, NewDepth, AccDepth, Acc).
-
-tb_prev(_, []) -> none;
-tb_prev(#tr{pid = Pid}, [T = #tr{pid = Pid} | Rest]) -> {T, Rest};
-tb_prev(T, [_ | Rest]) -> tb_prev(T, Rest);
-tb_prev(#tr{index = I, pid = Pid}, Tab) ->
-    try {prev(I, fun(#tr{pid = P}) -> P =:= Pid end, Tab), Tab}
-    catch error:not_found -> none
-    end.
+traceback_step(#tr{event = Event}, _, State = #{depth := Depth}) ->
+    {continue, State#{depth := update_depth(Depth, Event)}}.
 
 -spec tb_step(pred(tr()), tr(), map()) -> map().
 tb_step(PredF, T = #tr{pid = Pid, event = Event},
@@ -1366,6 +1369,29 @@ finalize_tree(Tree) ->
                 end, [], Tree).
 
 %% Filter ranges
+
+single_range_step(#tr{pid = P}, _, State = #{pid := Pid}) when P =/= Pid ->
+    {continue, State};
+single_range_step(T = #tr{event = Event}, MaxDepth, State = #{depth := Depth, traces := Traces}) ->
+    NewDepth = update_depth(Depth, Event),
+    NewTraces = case is_trace_in_range(T, MaxDepth, State) of
+                    true -> [T | Traces];
+                    false -> Traces
+                end,
+    NewState = State#{depth := NewDepth, traces := NewTraces},
+    case NewDepth of
+        0 -> {stop, NewState};
+        _ -> {continue, NewState}
+    end.
+
+is_trace_in_range(#tr{event = Event}, MaxDepth, #{depth := Depth}) ->
+    Depth < MaxDepth orelse (Depth =:= MaxDepth andalso ?is_return(Event)).
+
+range_result(#{depth := Depth, traces := Traces}, Output)
+  when Output =:= all;
+       Output =:= complete, Depth =:= 0;
+       Output =:= incomplete, Depth > 0 ->
+    lists:reverse(Traces).
 
 range_step(PredF, T = #tr{pid = Pid}, State = #{traces := Traces, pid_states := States, max_depth := MaxDepth}) ->
     PidState = maps:get(Pid, States, no_state),
@@ -1720,8 +1746,40 @@ tab(#{}) -> tab().
 default_tab() ->
     trace.
 
+lookup_trace(T = #tr{index = Index}, Tab) ->
+    T = lookup(Index, #{tab => Tab});
+lookup_trace(Index, Tab) when is_integer(Index) ->
+    lookup(Index, #{tab => Tab}).
+
+update_depth(Depth, call) -> Depth + 1;
+update_depth(Depth, Event) when ?is_return(Event) -> Depth - 1;
+update_depth(Depth, Event) when ?is_msg(Event) -> Depth.
+
 foldl(F, InitialState, List) when is_list(List) -> lists:foldl(F, InitialState, List);
 foldl(F, InitialState, Tab) -> ets:foldl(F, InitialState, Tab).
+
+fold(F, State) ->
+    case F(State) of
+        {continue, NewState} ->
+            fold(F, NewState);
+        {stop, FinalState} ->
+            FinalState
+    end.
+
+fold_next(Tab, asc, State = #{index := Index}) ->
+    State#{index := ets:next(Tab, Index)};
+fold_next(Tab, desc, State = #{index := Index}) ->
+    State#{index := ets:prev(Tab, Index)}.
+
+fold_step(F, Tab, Dir, State = #{index := Index}) ->
+    case ets:lookup(Tab, Index) of
+        [T] ->
+            case F(T, State) of
+                {continue, S} -> {continue, fold_next(Tab, Dir, S)};
+                {stop, S} -> {stop, S}
+            end;
+        [] -> {stop, State}
+    end.
 
 maybe_length(L) when is_list(L) -> length(L);
 maybe_length(I) when is_integer(I) -> I.

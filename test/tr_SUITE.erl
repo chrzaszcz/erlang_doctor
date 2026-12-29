@@ -349,10 +349,18 @@ range(_Config) ->
 
     %% return is not a call
     ?assertException(error, badarg, tr:range(fun(#tr{event = return}) -> true end)),
+    ?assertError({badmatch, #tr{event = return}}, tr:range(4)),
 
-    %% all traces from the first call to fib(2)
+    %% all traces from the first call to fib(1)
     Range1 = lists:sublist(Traces, 3, 2),
-    Range1 = tr:range(fun(#tr{data = [1]}) -> true end).
+    Range1 = tr:range(3),
+    Range1 = tr:range(hd(Range1), #{tab => Traces}),
+    Range1 = tr:range(fun(#tr{data = [1]}) -> true end),
+
+    Partial = lists:sublist(Traces, 4),
+    Tab = ets:new(partial, [named_table, ordered_set, {keypos, #tr.index}]),
+    ets:insert(Tab, Partial),
+    Partial = tr:range(1, #{tab => Tab}).
 
 range_max_depth(_Config) ->
     Traces = trace_fib3(),
@@ -363,12 +371,14 @@ range_max_depth(_Config) ->
 
     %% fib(3) with fib(2) and fib(1) inside
     Range2 = lists:sublist(Traces, 2) ++ lists:sublist(Traces, 7, 4),
+    Range2 = tr:range(1, #{max_depth => 2}),
     Range2 = tr:range(fun(#tr{event = call}) -> true end, #{max_depth => 2}).
 
 ranges_with_messages(_Config) ->
     Traces = trace_wait_and_reply(),
 
     %% all traces from the root call with messages
+    Traces = tr:range(1, #{max_depth => 2}),
     [Traces] = tr:ranges(fun(#tr{}) -> true end),
 
     %% nothing because 'send' is not a call
@@ -376,6 +386,7 @@ ranges_with_messages(_Config) ->
 
     %% root call and its return without messages (they have depth of 2)
     Range1 = [hd(Traces), lists:last(Traces)],
+    Range1 = tr:range(1, #{max_depth => 1}),
     [Range1] = tr:ranges(fun(#tr{}) -> true end, #{max_depth => 1}).
 
 incomplete_ranges(_Config) ->
@@ -401,13 +412,18 @@ incomplete_ranges(_Config) ->
         [T1, T2, T3] = tr:select(),
 
     %% Ranges with missing returns are included at the end
+    [T1] = tr:range(1),
     [[T2, T3], [T1]] = tr:ranges(fun(#tr{}) -> true end),
     [[T2, T3], [T1]] = tr:ranges(fun(#tr{}) -> true end, #{output => all}),
 
     %% Skip ranges with missing returns
+    [T2, T3] = tr:range(T2, #{output => complete}),
+    ?assertError(function_clause, tr:range(1, #{output => complete})),
     [[T2, T3]] = tr:ranges(fun(#tr{}) -> true end, #{output => complete}),
 
-    %% Skip ranges with missing returns
+    %% Only ranges with missing returns
+    [T1] = tr:range(1, #{output => incomplete}),
+    ?assertError(function_clause, tr:range(T2, #{output => incomplete})),
     [[T1]] = tr:ranges(fun(#tr{}) -> true end, #{output => incomplete}).
 
 contains(_Config) ->
@@ -599,10 +615,12 @@ single_tb(_Config) ->
 indexed_tb(_Config) ->
     Traces = [Fib3, Fib2, _, _, Fib0 | _] = trace_fib3(),
     ?assertEqual([Fib0, Fib2, Fib3], tr:traceback(6)),
+    ?assertEqual([Fib0, Fib2, Fib3], tr:traceback(6, #{tab => Traces})),
+    ?assertEqual([Fib0, Fib2, Fib3], tr:traceback(Fib0, #{tab => Traces})),
     ?assertEqual([Fib2, Fib0], tr:traceback(Fib0, #{max_depth => 2, order => bottom_up})),
     ?assertEqual(Fib2, tr:traceback(6, #{format => root, max_depth => 2})),
     ?assertEqual([tr:to_preview(Fib0, 32)],
-                 tr:traceback(6, #{tab => Traces, max_depth => 1, trace_format => {preview, 32}})).
+                 tr:traceback(6, #{max_depth => 1, trace_format => {preview, 32}})).
 
 indexed_tb_interleaved(_Config) ->
     trace_interleaved(),
