@@ -157,7 +157,13 @@
 
 -type range_options() :: #{tab => tr_source(),
                            max_depth => limit(),
+                           max_traces => limit(),
+                           trace_format => trace_format(),
                            output => range_output()}.
+
+-type ranges_options() :: #{tab => tr_source(),
+                            max_depth => limit(),
+                            output => range_output()}.
 %% Options for trace ranges.
 %%
 %% Optional `limit' is the maximum depth of calls in the returned ranges.
@@ -484,11 +490,11 @@ filter_step(T, Opts = #{pred := Pred}, State = #{scanned := Scanned, returned :=
                    true -> State#{returned := N + 1, traces := [format_trace(T, Opts) | Traces]};
                    _ -> State
                end,
-    filter_limits(Opts, NewState#{scanned := Scanned + 1}).
+    apply_filter_limits(Opts, NewState#{scanned := Scanned + 1}).
 
-filter_limits(#{max_scanned := N}, State = #{scanned := N}) -> {stop, State};
-filter_limits(#{max_returned := N}, State = #{returned := N}) -> {stop, State};
-filter_limits(_, State) -> {continue, State}.
+apply_filter_limits(#{max_scanned := N}, State = #{scanned := N}) -> {stop, State};
+apply_filter_limits(#{max_returned := N}, State = #{returned := N}) -> {stop, State};
+apply_filter_limits(_, State) -> {continue, State}.
 
 %% @doc Returns traceback of the first matching trace from {@link tr_source()}.
 %%
@@ -571,20 +577,20 @@ range(Pred) ->
 %% @doc Returns a list of traces from {@link tr_source()} between the first matched call and the corresponding return.
 %%
 %% Fails if no call is matched.
--spec range(pred_name() | pred(tr()) | index() | tr(), range_options()) -> [tr()].
+-spec range(index() | tr(), range_options()) -> [tr() | map()];
+           (pred_name() | pred(tr()), ranges_options()) -> [tr()].
 range(Index, Options = #{tab := Ts}) when is_integer(Index), is_list(Ts) ->
     range(fun(#tr{index = I}) -> Index =:= I end, Options);
 range(T = #tr{}, Options = #{tab := Ts}) when is_list(Ts) ->
     range(fun(Tr) -> Tr =:= T end, Options);
-range(From, Options) when is_integer(From); is_record(From, tr) ->
-    Tab = tab(Options),
+range(From, Opts) when is_integer(From); is_record(From, tr) ->
+    Tab = tab(Opts),
     #tr{event = call, index = Index, pid = Pid} = lookup_trace(From, Tab),
-    MaxDepth = maps:get(max_depth, Options, infinity),
-    Output = maps:get(output, Options, all),
-    State = #{index => Index, pid => Pid, depth => 0, traces => []},
-    Step = fun(T, S) -> single_range_step(T, MaxDepth, S) end,
+    Options = maps:merge(#{max_depth => infinity, output => all}, Opts),
+    State = #{index => Index, pid => Pid, depth => 0, count => 0, traces => []},
+    Step = fun(T, S) -> single_range_step(T, Options, S) end,
     F = fun(S) -> fold_step(Step, Tab, asc, S) end,
-    range_result(fold(F, State), Output);
+    range_result(fold(F, State), Options);
 range(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
     hd(ranges(Pred, Options)).
 
@@ -596,7 +602,7 @@ ranges(Pred) ->
     ranges(Pred, #{}).
 
 %% @doc Returns lists of traces from {@link tr_source()} between matched calls and corresponding returns.
--spec ranges(pred_name() | pred(tr()), range_options()) -> [[tr()]].
+-spec ranges(pred_name() | pred(tr()), ranges_options()) -> [[tr()]].
 ranges(Pred, Options) when is_map(Options) ->
     Tab = tab(Options),
     Output = maps:get(output, Options, all),
@@ -877,7 +883,7 @@ prev(Index, Pred, Tab) ->
     end.
 
 -spec format_trace(tr(), lookup_options() | prev_next_options() | filter_prev_next_options() |
-                         traceback_options()) -> tr() | map().
+                         traceback_options() | range_options()) -> tr() | map().
 format_trace(Trace, Options) ->
     case maps:get(trace_format, Options, record) of
         record -> Trace;
@@ -1372,22 +1378,21 @@ finalize_tree(Tree) ->
 
 single_range_step(#tr{pid = P}, _, State = #{pid := Pid}) when P =/= Pid ->
     {continue, State};
-single_range_step(T = #tr{event = Event}, MaxDepth, State = #{depth := Depth, traces := Traces}) ->
-    NewDepth = update_depth(Depth, Event),
-    NewTraces = case is_trace_in_range(T, MaxDepth, State) of
-                    true -> [T | Traces];
-                    false -> Traces
-                end,
-    NewState = State#{depth := NewDepth, traces := NewTraces},
-    case NewDepth of
-        0 -> {stop, NewState};
-        _ -> {continue, NewState}
-    end.
+single_range_step(T = #tr{event = Event}, Options, State = #{depth := Depth, count := N, traces := Traces}) ->
+    NewState = case is_trace_in_range(T, Options, State) of
+                   true -> State#{count := N + 1, traces := [format_trace(T, Options) | Traces]};
+                   false -> State
+               end,
+    apply_range_limits(Options, NewState#{depth := update_depth(Depth, Event)}).
 
-is_trace_in_range(#tr{event = Event}, MaxDepth, #{depth := Depth}) ->
+is_trace_in_range(#tr{event = Event}, #{max_depth := MaxDepth}, #{depth := Depth}) ->
     Depth < MaxDepth orelse (Depth =:= MaxDepth andalso ?is_return(Event)).
 
-range_result(#{depth := Depth, traces := Traces}, Output)
+apply_range_limits(_, State = #{depth := 0}) -> {stop, State};
+apply_range_limits(#{max_traces := N}, State = #{count := N}) -> {stop, State};
+apply_range_limits(_, State) -> {continue, State}.
+
+range_result(#{depth := Depth, traces := Traces}, #{output := Output})
   when Output =:= all;
        Output =:= complete, Depth =:= 0;
        Output =:= incomplete, Depth > 0 ->

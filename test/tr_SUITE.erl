@@ -346,6 +346,8 @@ range(_Config) ->
     Traces = tr:range(fun(#tr{event = call}) -> true end),
     Traces = tr:range(1),
     Traces = tr:range(hd(Traces)),
+    ?assertEqual([tr:to_preview(hd(Traces), 32)],
+                 tr:range(hd(Traces), #{max_traces => 1, trace_format => {preview, 32}})),
 
     %% return is not a call
     ?assertException(error, badarg, tr:range(fun(#tr{event = return}) -> true end)),
@@ -354,6 +356,7 @@ range(_Config) ->
     %% all traces from the first call to fib(1)
     Range1 = lists:sublist(Traces, 3, 2),
     Range1 = tr:range(3),
+    ?assertError(function_clause, tr:range(3, #{max_traces => 2, output => incomplete})),
     Range1 = tr:range(hd(Range1), #{tab => Traces}),
     Range1 = tr:range(fun(#tr{data = [1]}) -> true end),
 
@@ -372,6 +375,9 @@ range_max_depth(_Config) ->
     %% fib(3) with fib(2) and fib(1) inside
     Range2 = lists:sublist(Traces, 2) ++ lists:sublist(Traces, 7, 4),
     Range2 = tr:range(1, #{max_depth => 2}),
+    Limits = #{max_depth => 2, max_traces => 3},
+    ?assertEqual(lists:sublist(Range2, 3), tr:range(1, Limits#{output => incomplete})),
+    ?assertError(function_clause, tr:range(1, Limits#{output => complete})),
     Range2 = tr:range(fun(#tr{event = call}) -> true end, #{max_depth => 2}).
 
 ranges_with_messages(_Config) ->
