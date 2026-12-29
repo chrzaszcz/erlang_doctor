@@ -167,6 +167,12 @@
 %% Which ranges to return. Incomplete ranges are missing at least one return.
 %% By default, all ranges are returned.
 
+-type traceback_options() :: #{tab => tr_source(),
+                               format => list | root,
+                               order => tb_order(),
+                               max_depth => limit(),
+                               trace_format => trace_format()}.
+
 -type tb_options() :: #{tab => tr_source(),
                         output => tb_output(),
                         format => tb_format(),
@@ -497,11 +503,23 @@ traceback(Pred) ->
 %%
 %% Fails if no trace is matched.
 %% The `limit' option does not apply.
--spec traceback(pred_name() | pred(tr()) | index() | tr(), tb_options()) -> [tr()] | tr() | tb_tree().
-traceback(Index, Options) when is_integer(Index) ->
-    traceback(fun(#tr{index = I}) -> Index =:= I end, Options);
-traceback(T = #tr{}, Options) ->
-    traceback(fun(Tr) -> Tr =:= T end, Options);
+-spec traceback(index() | tr(), traceback_options()) -> [tr() | map()] | tr() | map();
+               (pred_name() | pred(tr()), tb_options()) -> [tr()] | tr() | tb_tree().
+traceback(From, Opts) when is_integer(From); is_record(From, tr) ->
+    Options = maps:merge(#{format => list, order => top_down}, Opts),
+    {T, Source} = tb_start(From, tab(Options)),
+    Start = case T#tr.event of
+                call -> {T, Source};
+                _ -> tb_prev(T, Source)
+            end,
+    Calls = collect_tb_calls(Start, Options, 0, 0, []),
+    case Options of
+        #{format := root} ->
+            [Root] = Calls,
+            format_trace(Root, Options);
+        #{format := list, order := top_down} -> lists:reverse(Calls);
+        #{format := list, order := bottom_up} -> Calls
+    end;
 traceback(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
     [Result] = tracebacks(Pred, Options#{limit => 1}),
     Result.
@@ -847,7 +865,8 @@ prev(Index, Pred, Tab) ->
             error(not_found, [Index, Pred, Tab])
     end.
 
--spec format_trace(tr(), lookup_options() | prev_next_options() | filter_prev_next_options()) -> tr() | map().
+-spec format_trace(tr(), lookup_options() | prev_next_options() | filter_prev_next_options() |
+                         traceback_options()) -> tr() | map().
 format_trace(Trace, Options) ->
     case maps:get(trace_format, Options, record) of
         record -> Trace;
@@ -1241,6 +1260,40 @@ stop_skipping_messages(Pid, PidsTab) ->
     ets:insert(PidsTab, {Pid}).
 
 %% Filter tracebacks
+
+tb_start(T = #tr{index = I}, Tab) ->
+    {T, _} = tb_start(I, Tab);
+tb_start(I, Traces) when is_list(Traces) ->
+    {Before, [T | _]} = lists:splitwith(fun(#tr{index = J}) -> I =/= J end, Traces),
+    {T, lists:reverse(Before)};
+tb_start(I, Tab) ->
+    {lookup(I, #{tab => Tab}), Tab}.
+
+collect_tb_calls(none, _, _, _, Acc) -> Acc;
+collect_tb_calls({T = #tr{event = call}, Source}, Options, Depth, Depth, Acc) ->
+    Calls = case Options of
+                #{format := root} -> [T];
+                #{format := list} -> [format_trace(T, Options) | Acc]
+            end,
+    NewDepth = Depth + 1,
+    case Options of
+        #{max_depth := NewDepth} -> Calls;
+        _ -> collect_tb_calls(tb_prev(T, Source), Options, NewDepth, NewDepth, Calls)
+    end;
+collect_tb_calls({T = #tr{event = Event}, Source}, Options, Depth, AccDepth, Acc) ->
+    NewDepth = if ?is_return(Event) -> Depth - 1;
+                  Event =:= call -> Depth + 1;
+                  ?is_msg(Event) -> Depth
+               end,
+    collect_tb_calls(tb_prev(T, Source), Options, NewDepth, AccDepth, Acc).
+
+tb_prev(_, []) -> none;
+tb_prev(#tr{pid = Pid}, [T = #tr{pid = Pid} | Rest]) -> {T, Rest};
+tb_prev(T, [_ | Rest]) -> tb_prev(T, Rest);
+tb_prev(#tr{index = I, pid = Pid}, Tab) ->
+    try {prev(I, fun(#tr{pid = P}) -> P =:= Pid end, Tab), Tab}
+    catch error:not_found -> none
+    end.
 
 -spec tb_step(pred(tr()), tr(), map()) -> map().
 tb_step(PredF, T = #tr{pid = Pid, event = Event},

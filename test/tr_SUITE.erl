@@ -52,6 +52,8 @@ groups() ->
               ranges_with_messages,
               incomplete_ranges]},
      {traceback, [single_tb,
+                  indexed_tb,
+                  indexed_tb_interleaved,
                   single_tb_with_messages,
                   tb,
                   tb_bottom_up,
@@ -593,6 +595,20 @@ single_tb(_Config) ->
     TB2 = tr:traceback(PredF, #{order => bottom_up}),
     ct:pal("Bottom-up TB: ~p~n", [TB2]),
     ?assertEqual(lists:reverse(TB), TB2).
+
+indexed_tb(_Config) ->
+    Traces = [Fib3, Fib2, _, _, Fib0 | _] = trace_fib3(),
+    ?assertEqual([Fib0, Fib2, Fib3], tr:traceback(6)),
+    ?assertEqual([Fib2, Fib0], tr:traceback(Fib0, #{max_depth => 2, order => bottom_up})),
+    ?assertEqual(Fib2, tr:traceback(6, #{format => root, max_depth => 2})),
+    ?assertEqual([tr:to_preview(Fib0, 32)],
+                 tr:traceback(6, #{tab => Traces, max_depth => 1, trace_format => {preview, 32}})).
+
+indexed_tb_interleaved(_Config) ->
+    trace_interleaved(),
+    [Call1, Call2, Return1, Return2] = tr:select(),
+    ?assertEqual([Call1], tr:traceback(Return1)),
+    ?assertEqual([Call2], tr:traceback(Return2)).
 
 single_tb_with_messages(_Config) ->
     Traces = [Call, Send, Recv|_] = trace_wait_and_reply(),
