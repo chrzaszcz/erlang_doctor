@@ -73,7 +73,8 @@ groups() ->
              next,
              prev,
              to_map,
-             to_preview]},
+             to_preview,
+             preview_args]},
      {call_stat, [simple_total,
                   tree_total,
                   simple_total_with_messages,
@@ -491,7 +492,7 @@ lookup(_Config) ->
     ?assertEqual(tr:to_map(T), tr:lookup(1, #{trace_format => map})),
     ?assertEqual(tr:to_preview(T, 64), tr:lookup(1, #{trace_format => {preview, 64}})),
     [?assertError({case_clause, Format}, tr:lookup(1, #{trace_format => Format}))
-     || Format <- [preview, {preview, infinity}, {preview, 2}]].
+     || Format <- [preview, {preview, infinity}, {preview, 2}, {preview, 64, 2}]].
 
 next(_Config) ->
     {P1, P2} = trace_interleaved(),
@@ -565,8 +566,18 @@ to_preview(_Config) ->
     ?assertNotEqual(nomatch, binary:match(Pretty, <<"\n">>)),
     ?assertError(function_clause, tr:to_preview(Trace, 2)),
     ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, 3)),
+    Exception = Trace#tr{event = exception, data = {error, badarg}},
+    ?assertMatch(#{data := {error, <<"badarg">>}}, tr:to_preview(Exception, 6)),
     %% The byte limit cuts through é, so the preview ends before it.
     ?assertMatch(#{data := <<"\"caf...">>}, tr:to_preview(Trace, 8)).
+
+preview_args(_Config) ->
+    Call = #tr{index = 1, pid = self(), event = call, data = [abcdefghijk, a, abcdefghijk], ts = 1},
+    ets:insert(tr:tab(), Call),
+    Preview = fun(Max) -> tr:lookup(1, #{trace_format => {preview, Max, 4}}) end,
+    ?assertMatch(#{data := [<<"abc...">>, <<"a">>, <<"abcd...">>]}, Preview(14)),
+    ?assertMatch(#{data := [<<"a...">>, <<"a">>, <<"abcd...">>]}, Preview(12)),
+    ?assertEqual(tr:to_preview(Call, 11), Preview(11)).
 
 single_tb(_Config) ->
     tr:trace([{?MODULE, fib, 1}]),

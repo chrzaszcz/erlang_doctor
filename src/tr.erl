@@ -289,8 +289,11 @@
 -type tree_item() :: {acc_time(), call_tree_count(), tree()}.
 %% Function call tree with its accumulated time and number of repetitions.
 
--type trace_format() :: record | map | {preview, pos_integer()}.
+-type trace_format() :: record | map | {preview, pos_integer()} | {preview, pos_integer(), pos_integer()}.
 %% `{preview, MaxBytes}' limits the UTF-8 data preview to MaxBytes bytes (minimum: 3).
+%% `{preview, MaxBytes, MinArgBytes}' previews call arguments separately, reserving
+%% MinArgBytes (minimum: 3) for each remaining argument. If the reservations
+%% exceed MaxBytes, the argument list is previewed as a single binary.
 
 -type lookup_options() :: #{tab => table(),
                             trace_format => trace_format()}.
@@ -849,7 +852,10 @@ format_trace(Trace, Options) ->
     case maps:get(trace_format, Options, record) of
         record -> Trace;
         map -> to_map(Trace);
-        {preview, MaxBytes} when is_integer(MaxBytes), MaxBytes >= 3 -> to_preview(Trace, MaxBytes)
+        {preview, MaxBytes} when is_integer(MaxBytes), MaxBytes >= 3 -> to_preview(Trace, MaxBytes);
+        {preview, MaxBytes, MinArgBytes} when is_integer(MaxBytes), MaxBytes >= 3,
+                                             is_integer(MinArgBytes), MinArgBytes >= 3 ->
+            to_preview(Trace, MaxBytes, MinArgBytes)
     end.
 
 %% @doc Returns all module names for an application.
@@ -879,20 +885,40 @@ to_map(#tr{} = Tr) ->
     maps:from_list(lists:map(fun ({Index, Field}) -> {Field, element(Index, Tr)} end, IndexedFields)).
 
 %% @doc Returns a trace map without the record tag. PIDs, the RFC 3339 timestamp
-%% and the pretty-printed data preview are UTF-8 binaries. The data preview
-%% occupies at most MaxBytes bytes (minimum: 3).
+%% and the pretty-printed data preview are UTF-8 binaries. For exceptions,
+%% data is `{Class, Preview}'. Only the preview counts towards MaxBytes (minimum: 3).
 -spec to_preview(tr(), pos_integer()) -> map().
-to_preview(#tr{} = Tr, MaxBytes) ->
+to_preview(Tr, MaxBytes) ->
+    to_preview(Tr, MaxBytes, undefined).
+
+to_preview(#tr{} = Tr, MaxBytes, MinArgBytes) ->
     #{index => Tr#tr.index,
       pid => list_to_binary(pid_to_list(Tr#tr.pid)),
       event => Tr#tr.event,
       mfa => Tr#tr.mfa,
-      data => preview_data(Tr#tr.data, MaxBytes),
+      data => preview_data(Tr, MaxBytes, MinArgBytes),
       ts => list_to_binary(ts(Tr)),
       info => preview_info(Tr#tr.info)}.
 
 preview_info({Pid, Exists}) when is_pid(Pid) -> {list_to_binary(pid_to_list(Pid)), Exists};
 preview_info(Info) -> Info.
+
+preview_data(#tr{event = exception, data = {Class, Value}}, MaxBytes, _) when is_atom(Class) ->
+    {Class, preview_data(Value, MaxBytes)};
+preview_data(#tr{event = call, data = Args}, MaxBytes, MinArgBytes)
+  when is_integer(MinArgBytes), is_list(Args) ->
+    case MaxBytes - length(Args) * MinArgBytes of
+        Extra when Extra >= 0 -> preview_args(Args, Extra, MinArgBytes);
+        _ -> preview_data(Args, MaxBytes)
+    end;
+preview_data(#tr{data = Data}, MaxBytes, _) ->
+    preview_data(Data, MaxBytes).
+
+preview_args([], _, _) -> [];
+preview_args([Arg | Args], Extra, MinArgBytes) ->
+    Budget = Extra + MinArgBytes,
+    Preview = preview_data(Arg, Budget),
+    [Preview | preview_args(Args, Budget - byte_size(Preview), MinArgBytes)].
 
 preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= 3 ->
     %% A fixed print depth would truncate long binaries even with a larger budget.
