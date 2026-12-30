@@ -76,7 +76,9 @@ groups() ->
              prev,
              to_map,
              to_preview,
-             preview_args]},
+             preview_args,
+             preview_boundaries,
+             preview_budget]},
      {call_stat, [simple_total,
                   tree_total,
                   simple_total_with_messages,
@@ -591,7 +593,7 @@ to_preview(_Config) ->
                  maps:get(data, tr:to_preview(Trace#tr{data = Nested}, 256))),
     %% Both keys truncate to the same preview. Preserve the map as text.
     Collision = Trace#tr{data = #{long_key_one => a, long_key_two => b}},
-    ?assert(is_binary(maps:get(data, tr:to_preview(Collision, 12)))),
+    ?assert(is_binary(maps:get(data, tr:to_preview(Collision, 39)))),
     ?assertError(function_clause, tr:to_preview(Trace, 2)),
     ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, 3)),
     Exception = Trace#tr{event = exception, data = {error, badarg}},
@@ -603,6 +605,8 @@ preview_args(_Config) ->
     Call = #tr{index = 1, pid = self(), event = call, ts = 1},
     Preview = fun(Args, Max) -> maps:get(data, tr:to_preview(Call#tr{data = Args}, Max)) end,
     ?assertEqual([], Preview([], 3)),
+    %% Arguments start at level zero and share the full budget.
+    ?assertEqual([[<<"abc">>], [<<"def">>]], Preview([[abc], [def]], 18)),
     ?assertEqual([<<"65">>], Preview([65], 3)),
     ?assertEqual([<<"65">>, <<"66">>, <<"67">>], Preview([65, 66, 67], 9)),
     ?assert(is_binary(Preview([65, 66, 67], 8))),
@@ -612,6 +616,58 @@ preview_args(_Config) ->
     ?assert(byte_size(Small) < byte_size(Large)),
     ?assertEqual(16, byte_size(Small) + byte_size(Large)),
     ?assertEqual([<<"abc...">>, <<"abc...">>], Preview([abcdefgh, abcdefgh], 12)).
+
+preview_boundaries(_Config) ->
+    Trace = #tr{index = 1, pid = self(), event = return, ts = 1},
+    Preview = fun(Data, Max) -> maps:get(data, tr:to_preview(Trace#tr{data = Data}, Max)) end,
+    lists:foreach(
+      fun({Data, Expected, Limit}) ->
+          ?assertEqual(Expected, Preview(Data, Limit)),
+          ?assert(is_binary(Preview(Data, Limit - 1)))
+      end,
+      [{[abc], [<<"abc">>], 9},
+       {{abc}, {<<"abc">>}, 9},
+       {[abc, def], [<<"abc">>, <<"def">>], 16},
+       {{abc, def}, {<<"abc">>, <<"def">>}, 16},
+       {#{abc => def}, #{<<"abc">> => <<"def">>}, 21},
+       {#{abc => def, ghi => jkl}, #{<<"abc">> => <<"def">>, <<"ghi">> => <<"jkl">>}, 39}]),
+    ?assertEqual({[<<"abc">>]}, Preview({[abc]}, 19)),
+    ?assert(is_binary(element(1, Preview({[abc]}, 18)))),
+    %% Equal-sized terms get equal budgets. The key needs 13 bytes at level 1,
+    %% while the value needs 17 at level 2.
+    Map = #{{abc} => {def}},
+    [{Key, Value}] = maps:to_list(Preview(Map, 41)),
+    ?assertEqual({<<"abc">>}, Key),
+    ?assert(is_binary(Value)),
+    ?assertEqual(#{{<<"abc">>} => {<<"def">>}}, Preview(Map, 49)).
+
+preview_budget(_Config) ->
+    Trace = #tr{index = 1, pid = self(), event = recv, ts = 1},
+    Deep = lists:foldl(fun(_, Acc) -> [{Acc}] end, abc, lists:seq(1, 200)),
+    Terms = [Deep, [a | b], "abc", [{}, #{}, []],
+             #{[abc, def] => {foo, [bar, baz]}, xyz => binary:copy(<<"x">>, 512)}],
+    [begin
+         #{data := Preview} = tr:to_preview(Trace#tr{data = Term}, Budget),
+         Size = iolist_size(multiline_preview(Preview, "")),
+         ?assert(Size =< Budget)
+     end || Term <- Terms, Budget <- lists:seq(3, 128) ++ [256, 1024, 65536]],
+    ok.
+
+multiline_preview(Text, _) when is_binary(Text) -> Text;
+multiline_preview({}, _) -> "{}";
+multiline_preview(Map, _) when map_size(Map) =:= 0 -> "#{}";
+multiline_preview(Term, Indent) ->
+    Next = ["  ", Indent],
+    {Open, Items, Close} = case Term of
+        L when is_list(L) -> {"[", [multiline_preview(E, Next) || E <- L], "]"};
+        T when is_tuple(T) -> {"{", [multiline_preview(E, Next) || E <- tuple_to_list(T)], "}"};
+        M when is_map(M) ->
+            ValueIndent = ["  ", Next],
+            Pairs = [[multiline_preview(K, Next), " =>\n", ValueIndent, multiline_preview(V, ValueIndent)]
+                     || {K, V} <- maps:to_list(M)],
+            {"#{", Pairs, "}"}
+    end,
+    [Open, "\n", Next, lists:join([",\n", Next], Items), "\n", Indent, Close].
 
 single_tb(_Config) ->
     tr:trace([{?MODULE, fib, 1}]),

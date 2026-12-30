@@ -785,36 +785,58 @@ match_val_fun(Pred, Val) ->
             end
     end.
 
+-define(MIN_PREVIEW_BYTES, 3).
+
 %% @doc Preview a term with a budget of at least three bytes.
 %% Non-printable lists, tuples and maps expand into nested previews while the budget allows.
 -spec preview_term(term(), pos_integer()) -> binary() | list() | tuple() | map().
-preview_term(L = [_|_], Budget) when is_integer(Budget), Budget > 3, length(L) * 3 =< Budget ->
-    case io_lib:printable_list(L) of
-        true -> preview_data(L, Budget);
-        false -> preview_list(L, Budget)
-    end;
-preview_term(T, Budget) when is_integer(Budget), Budget > 3, tuple_size(T) * 3 =< Budget ->
-    preview_tuple(T, Budget);
-preview_term(M, Budget) when is_integer(Budget), Budget >= 3, map_size(M) * 6 =< Budget ->
-    preview_map(M, Budget);
 preview_term(Data, Budget) ->
+    preview_term(Data, Budget, 0).
+
+preview_term(L = [_|_], Budget, Level) when is_integer(Budget), length(L) > 0 ->
+    Length = length(L),
+    Remaining = Budget - list_or_tuple_overhead(Length, Level),
+    case Remaining >= Length * ?MIN_PREVIEW_BYTES andalso not io_lib:printable_list(L) of
+        true -> preview_list(L, Remaining, Level + 1);
+        false -> preview_data(L, Budget)
+    end;
+preview_term({}, Budget, _) when is_integer(Budget), Budget > ?MIN_PREVIEW_BYTES ->
+    {};
+preview_term(T, Budget, Level) when is_integer(Budget), tuple_size(T) > 0 ->
+    Size = tuple_size(T),
+    Remaining = Budget - list_or_tuple_overhead(Size, Level),
+    case Remaining >= Size * ?MIN_PREVIEW_BYTES of
+        true -> preview_tuple(T, Remaining, Level + 1);
+        false -> preview_data(T, Budget)
+    end;
+preview_term(M, Budget, _) when is_integer(Budget), Budget >= ?MIN_PREVIEW_BYTES, map_size(M) =:= 0 ->
+    M;
+preview_term(M, Budget, Level) when is_integer(Budget), map_size(M) > 0 ->
+    Size = map_size(M),
+    Remaining = Budget - map_overhead(Size, Level),
+    case Remaining >= Size * 2 * ?MIN_PREVIEW_BYTES of
+        true -> preview_map(M, Remaining, Level, Budget);
+        false -> preview_data(M, Budget)
+    end;
+preview_term(Data, Budget, _) ->
     preview_data(Data, Budget).
 
-%% A singleton has no siblings to share the budget, so charge one byte
-%% to ensure the budget decreases at every level.
-preview_list([Elem], Budget) when Budget > 3 ->
-    [preview_term(Elem, Budget - 1)];
-preview_list(L, Budget) ->
+preview_list(L, Budget, ElemLevel) ->
     Budgets = distribute_budget(lists:map(fun term_size/1, L), Budget),
-    [preview_term(Elem, ElemBudget) || {Elem, ElemBudget} <- lists:zip(L, Budgets)].
+    preview_elements(L, Budgets, ElemLevel).
 
-preview_tuple(T, Budget) ->
-    list_to_tuple(preview_list(tuple_to_list(T), Budget)).
+preview_elements(L, Budgets, ElemLevel) ->
+    [preview_term(Elem, ElemBudget, ElemLevel) || {Elem, ElemBudget} <- lists:zip(L, Budgets)].
 
-preview_map(M, Budget) ->
+preview_tuple(T, Budget, ElemLevel) ->
+    list_to_tuple(preview_list(tuple_to_list(T), Budget, ElemLevel)).
+
+preview_map(M, Remaining, Level, Budget) ->
     {Keys, Values} = lists:unzip(maps:to_list(M)),
-    Previews = preview_list(Keys ++ Values, Budget),
-    {KeyPreviews, ValuePreviews} = lists:split(map_size(M), Previews),
+    Budgets = distribute_budget(lists:map(fun term_size/1, Keys ++ Values), Remaining),
+    {KeyBudgets, ValueBudgets} = lists:split(map_size(M), Budgets),
+    KeyPreviews = preview_elements(Keys, KeyBudgets, Level + 1),
+    ValuePreviews = preview_elements(Values, ValueBudgets, Level + 2),
     Preview = maps:from_list(lists:zip(KeyPreviews, ValuePreviews)),
     %% Distinct keys can have identical previews. Avoid silently dropping entries.
     case map_size(Preview) =:= map_size(M) of
@@ -822,12 +844,24 @@ preview_map(M, Budget) ->
         false -> preview_data(M, Budget)
     end.
 
+-define(INDENT_SIZE, 2).
+
+%% Each element is indented one level deeper. The closing delimiter stays
+%% at the current level, so the byte cost grows as O(Length * (Level + 1)).
+list_or_tuple_overhead(Length, Level) when Length > 0 ->
+    (Length * (Level + 1) + Level) * ?INDENT_SIZE + 2 * (Length + 1).
+
+%% Each entry spans two lines, with the key one level deeper and the value
+%% two levels deeper. The byte cost grows as O(Size * (Level + 1)).
+map_overhead(Size, Level) when Size > 0 ->
+    (Size * (2 * Level + 3) + Level) * ?INDENT_SIZE + 6 * Size + 3.
+
 distribute_budget(Sizes, Budget) ->
     TotalSize = lists:sum(Sizes),
-    ToDistribute = Budget - length(Sizes) * 3,
+    ToDistribute = Budget - length(Sizes) * ?MIN_PREVIEW_BYTES,
     ExactParts = [Size * ToDistribute / TotalSize || Size <- Sizes],
     {Parts, _Leftover} = lists:mapfoldl(fun distribute_budget_step/2, 0.0, ExactParts),
-    [Part + 3 || Part <- Parts].
+    [Part + ?MIN_PREVIEW_BYTES || Part <- Parts].
 
 distribute_budget_step(ExactPart, Leftover) ->
     Part = round(Leftover + ExactPart),
@@ -937,7 +971,7 @@ format_trace(Trace, Options) ->
     case maps:get(trace_format, Options, record) of
         record -> Trace;
         map -> to_map(Trace);
-        {preview, MaxBytes} when is_integer(MaxBytes), MaxBytes >= 3 -> to_preview(Trace, MaxBytes)
+        {preview, MaxBytes} when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES -> to_preview(Trace, MaxBytes)
     end.
 
 %% @doc Returns all module names for an application.
@@ -985,13 +1019,13 @@ preview_info(Info) -> Info.
 preview_trace_data(#tr{event = exception, data = {Class, Value}}, MaxBytes) when is_atom(Class) ->
     {Class, preview_term(Value, MaxBytes)};
 preview_trace_data(#tr{event = call, data = Args}, MaxBytes)
-  when is_integer(MaxBytes), MaxBytes >= 3, length(Args) * 3 =< MaxBytes ->
+  when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES, length(Args) * ?MIN_PREVIEW_BYTES =< MaxBytes ->
     %% The argument list itself is never a string.
-    preview_list(Args, MaxBytes);
+    preview_list(Args, MaxBytes, 0);
 preview_trace_data(#tr{data = Data}, MaxBytes) ->
     preview_term(Data, MaxBytes).
 
-preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= 3 ->
+preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES ->
     %% A fixed print depth would truncate long binaries even with a larger budget.
     Text = io_lib:format("~tp", [Data], [{chars_limit, MaxBytes}]),
     Preview = limit_preview_bytes(unicode:characters_to_binary(Text), MaxBytes),
@@ -1001,7 +1035,7 @@ preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= 3 ->
 limit_preview_bytes(Bin, MaxBytes) when byte_size(Bin) =< MaxBytes ->
     Bin;
 limit_preview_bytes(Bin, MaxBytes) ->
-    Prefix = binary:part(Bin, 0, MaxBytes - 3),
+    Prefix = binary:part(Bin, 0, MaxBytes - ?MIN_PREVIEW_BYTES),
     case unicode:characters_to_binary(Prefix) of
         {incomplete, Valid, _} -> <<Valid/binary, "...">>;
         Valid -> <<Valid/binary, "...">>
