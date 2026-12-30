@@ -516,7 +516,7 @@ lookup(_Config) ->
     ?assertEqual(tr:to_map(T), tr:lookup(1, #{trace_format => map})),
     ?assertEqual(tr:to_preview(T, 64), tr:lookup(1, #{trace_format => {preview, 64}})),
     [?assertError({case_clause, Format}, tr:lookup(1, #{trace_format => Format}))
-     || Format <- [preview, {preview, infinity}, {preview, 2}, {preview, 64, 2}]].
+     || Format <- [preview, {preview, infinity}, {preview, 2}, {preview, 64, 4}]].
 
 next(_Config) ->
     {P1, P2} = trace_interleaved(),
@@ -550,7 +550,7 @@ prev(_Config) ->
     Pred = fun(#tr{pid = P, event = call}) -> P =/= P2 end,
     ?assertEqual(T1, tr:prev(T4, #{pred => Pred})),
     ?assertEqual(T1, tr:prev(4, #{pred => Pred})),
-    ?assertMatch(#{index := 1, data := <<"...">>},
+    ?assertMatch(#{index := 1, data := [<<"...">>]},
                  tr:prev(4, #{pred => Pred, trace_format => {preview, 3}})),
     ?assertEqual([T3, T2, T1], tr:filter_prev(4, #{})),
     ?assertEqual([tr:to_preview(T1, 64)], tr:filter_prev(T4, #{pred => Pred, trace_format => {preview, 64}})),
@@ -586,8 +586,12 @@ to_preview(_Config) ->
                    data => <<"\"café noir\""/utf8>>, ts => Timestamp, info => no_info}, Full),
     Send = Trace#tr{event = send, info = {list_to_pid("<0.115.0>"), false}},
     ?assertMatch(#{pid := Pid, info := {<<"<0.115.0>">>, false}}, tr:to_preview(Send, 20)),
-    #{data := Pretty} = tr:to_preview(Trace#tr{data = lists:seq(1, 40)}, 256),
-    ?assertNotEqual(nomatch, binary:match(Pretty, <<"\n">>)),
+    Nested = [{ok, #{key => "ABC"}}, [1, 2]],
+    ?assertEqual([{<<"ok">>, #{<<"key">> => <<"\"ABC\"">>}}, [<<"1">>, <<"2">>]],
+                 maps:get(data, tr:to_preview(Trace#tr{data = Nested}, 256))),
+    %% Both keys truncate to the same preview. Preserve the map as text.
+    Collision = Trace#tr{data = #{long_key_one => a, long_key_two => b}},
+    ?assert(is_binary(maps:get(data, tr:to_preview(Collision, 12)))),
     ?assertError(function_clause, tr:to_preview(Trace, 2)),
     ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, 3)),
     Exception = Trace#tr{event = exception, data = {error, badarg}},
@@ -596,12 +600,18 @@ to_preview(_Config) ->
     ?assertMatch(#{data := <<"\"caf...">>}, tr:to_preview(Trace, 8)).
 
 preview_args(_Config) ->
-    Call = #tr{index = 1, pid = self(), event = call, data = [abcdefghijk, a, abcdefghijk], ts = 1},
-    ets:insert(tr:tab(), Call),
-    Preview = fun(Max) -> tr:lookup(1, #{trace_format => {preview, Max, 4}}) end,
-    ?assertMatch(#{data := [<<"abc...">>, <<"a">>, <<"abcd...">>]}, Preview(14)),
-    ?assertMatch(#{data := [<<"a...">>, <<"a">>, <<"abcd...">>]}, Preview(12)),
-    ?assertEqual(tr:to_preview(Call, 11), Preview(11)).
+    Call = #tr{index = 1, pid = self(), event = call, ts = 1},
+    Preview = fun(Args, Max) -> maps:get(data, tr:to_preview(Call#tr{data = Args}, Max)) end,
+    ?assertEqual([], Preview([], 3)),
+    ?assertEqual([<<"65">>], Preview([65], 3)),
+    ?assertEqual([<<"65">>, <<"66">>, <<"67">>], Preview([65, 66, 67], 9)),
+    ?assert(is_binary(Preview([65, 66, 67], 8))),
+    ?assertEqual([<<"\"ABC\"">>, {<<"ok">>, <<"42">>}], Preview(["ABC", {ok, 42}], 100)),
+    ?assertEqual([<<"1">>, <<"...">>], Preview([1, <<0:800>>], 6)),
+    [Small, Large] = Preview([abcdefgh, abcdefghijklmnopqrstuvwxyz], 16),
+    ?assert(byte_size(Small) < byte_size(Large)),
+    ?assertEqual(16, byte_size(Small) + byte_size(Large)),
+    ?assertEqual([<<"abc...">>, <<"abc...">>], Preview([abcdefgh, abcdefgh], 12)).
 
 single_tb(_Config) ->
     tr:trace([{?MODULE, fib, 1}]),
