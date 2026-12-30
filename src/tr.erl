@@ -45,7 +45,7 @@
          mfargs/2,
          ts/1,
          to_map/1,
-         to_preview/2]).
+         to_preview/3]).
 
 %% gen_server callbacks
 -export([init/1,
@@ -301,8 +301,8 @@
 -type tree_item() :: {acc_time(), call_tree_count(), tree()}.
 %% Function call tree with its accumulated time and number of repetitions.
 
--type trace_format() :: record | map | {preview, pos_integer()}.
-%% `{preview, MaxBytes}' limits the combined UTF-8 preview leaves to MaxBytes bytes (minimum: 3).
+-type trace_format() :: record | map | {preview, pos_integer(), pos_integer()}.
+%% `{preview, MaxBytes, MaxLevel}' uses a textual preview at MaxLevel (root level 1).
 %% Call arguments are previewed separately when each can receive at least three bytes.
 
 -type lookup_options() :: #{tab => table(),
@@ -789,54 +789,54 @@ match_val_fun(Pred, Val) ->
 
 %% @doc Preview a term with a budget of at least three bytes.
 %% Non-printable lists, tuples and maps expand into nested previews while the budget allows.
--spec preview_term(term(), pos_integer()) -> binary() | list() | tuple() | map().
-preview_term(Data, Budget) ->
-    preview_term(Data, Budget, 0).
-
-preview_term(L = [_|_], Budget, Level) when is_integer(Budget), length(L) > 0 ->
+-spec preview_term(term(), pos_integer(), non_neg_integer(), pos_integer()) ->
+    binary() | list() | tuple() | map().
+preview_term(Data, Budget, _, 1) ->
+    preview_data(Data, Budget);
+preview_term(L = [_|_], Budget, Level, LevelsLeft) when is_integer(Budget), length(L) > 0 ->
     Length = length(L),
     Remaining = Budget - list_or_tuple_overhead(Length, Level),
     case Remaining >= Length * ?MIN_PREVIEW_BYTES andalso not io_lib:printable_list(L) of
-        true -> preview_list(L, Remaining, Level + 1);
+        true -> preview_list(L, Remaining, Level + 1, LevelsLeft - 1);
         false -> preview_data(L, Budget)
     end;
-preview_term({}, Budget, _) when is_integer(Budget), Budget > ?MIN_PREVIEW_BYTES ->
+preview_term({}, Budget, _, _) when is_integer(Budget), Budget > ?MIN_PREVIEW_BYTES ->
     {};
-preview_term(T, Budget, Level) when is_integer(Budget), tuple_size(T) > 0 ->
+preview_term(T, Budget, Level, LevelsLeft) when is_integer(Budget), tuple_size(T) > 0 ->
     Size = tuple_size(T),
     Remaining = Budget - list_or_tuple_overhead(Size, Level),
     case Remaining >= Size * ?MIN_PREVIEW_BYTES of
-        true -> preview_tuple(T, Remaining, Level + 1);
+        true -> preview_tuple(T, Remaining, Level + 1, LevelsLeft - 1);
         false -> preview_data(T, Budget)
     end;
-preview_term(M, Budget, _) when is_integer(Budget), Budget >= ?MIN_PREVIEW_BYTES, map_size(M) =:= 0 ->
+preview_term(M, Budget, _, _) when is_integer(Budget), Budget >= ?MIN_PREVIEW_BYTES, map_size(M) =:= 0 ->
     M;
-preview_term(M, Budget, Level) when is_integer(Budget), map_size(M) > 0 ->
+preview_term(M, Budget, Level, LevelsLeft) when is_integer(Budget), map_size(M) > 0 ->
     Size = map_size(M),
     Remaining = Budget - map_overhead(Size, Level),
     case Remaining >= Size * 2 * ?MIN_PREVIEW_BYTES of
-        true -> preview_map(M, Remaining, Level, Budget);
+        true -> preview_map(M, Remaining, Level, Budget, LevelsLeft - 1);
         false -> preview_data(M, Budget)
     end;
-preview_term(Data, Budget, _) ->
+preview_term(Data, Budget, _, _) ->
     preview_data(Data, Budget).
 
-preview_list(L, Budget, ElemLevel) ->
+preview_list(L, Budget, ElemLevel, LevelsLeft) ->
     Budgets = distribute_budget(lists:map(fun term_size/1, L), Budget),
-    preview_elements(L, Budgets, ElemLevel).
+    preview_elements(L, Budgets, ElemLevel, LevelsLeft).
 
-preview_elements(L, Budgets, ElemLevel) ->
-    [preview_term(Elem, ElemBudget, ElemLevel) || {Elem, ElemBudget} <- lists:zip(L, Budgets)].
+preview_elements(L, Budgets, ElemLevel, LevelsLeft) ->
+    [preview_term(Elem, ElemBudget, ElemLevel, LevelsLeft) || {Elem, ElemBudget} <- lists:zip(L, Budgets)].
 
-preview_tuple(T, Budget, ElemLevel) ->
-    list_to_tuple(preview_list(tuple_to_list(T), Budget, ElemLevel)).
+preview_tuple(T, Budget, ElemLevel, LevelsLeft) ->
+    list_to_tuple(preview_list(tuple_to_list(T), Budget, ElemLevel, LevelsLeft)).
 
-preview_map(M, Remaining, Level, Budget) ->
+preview_map(M, Remaining, Level, Budget, LevelsLeft) ->
     {Keys, Values} = lists:unzip(maps:to_list(M)),
     Budgets = distribute_budget(lists:map(fun term_size/1, Keys ++ Values), Remaining),
     {KeyBudgets, ValueBudgets} = lists:split(map_size(M), Budgets),
-    KeyPreviews = preview_elements(Keys, KeyBudgets, Level + 1),
-    ValuePreviews = preview_elements(Values, ValueBudgets, Level + 2),
+    KeyPreviews = preview_elements(Keys, KeyBudgets, Level + 1, LevelsLeft),
+    ValuePreviews = preview_elements(Values, ValueBudgets, Level + 2, LevelsLeft),
     Preview = maps:from_list(lists:zip(KeyPreviews, ValuePreviews)),
     %% Distinct keys can have identical previews. Avoid silently dropping entries.
     case map_size(Preview) =:= map_size(M) of
@@ -971,7 +971,9 @@ format_trace(Trace, Options) ->
     case maps:get(trace_format, Options, record) of
         record -> Trace;
         map -> to_map(Trace);
-        {preview, MaxBytes} when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES -> to_preview(Trace, MaxBytes)
+        {preview, MaxBytes, MaxLevel} when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES,
+                                           is_integer(MaxLevel), MaxLevel >= 1 ->
+            to_preview(Trace, MaxBytes, MaxLevel)
     end.
 
 %% @doc Returns all module names for an application.
@@ -1003,27 +1005,27 @@ to_map(#tr{} = Tr) ->
 %% @doc Returns a trace map without the record tag. PIDs and the RFC 3339 timestamp
 %% are UTF-8 binaries. Data is a nested term preview, wrapped in `{Class, Preview}'
 %% for exceptions. Only the UTF-8 preview leaves count towards MaxBytes (minimum: 3).
--spec to_preview(tr(), pos_integer()) -> map().
-to_preview(#tr{} = Tr, MaxBytes) ->
+-spec to_preview(tr(), pos_integer(), pos_integer()) -> map().
+to_preview(#tr{} = Tr, MaxBytes, MaxLevel)
+  when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES, is_integer(MaxLevel), MaxLevel >= 1 ->
     #{index => Tr#tr.index,
       pid => list_to_binary(pid_to_list(Tr#tr.pid)),
       event => Tr#tr.event,
       mfa => Tr#tr.mfa,
-      data => preview_trace_data(Tr, MaxBytes),
+      data => preview_trace_data(Tr, MaxBytes, MaxLevel),
       ts => list_to_binary(ts(Tr)),
       info => preview_info(Tr#tr.info)}.
 
 preview_info({Pid, Exists}) when is_pid(Pid) -> {list_to_binary(pid_to_list(Pid)), Exists};
 preview_info(Info) -> Info.
 
-preview_trace_data(#tr{event = exception, data = {Class, Value}}, MaxBytes) when is_atom(Class) ->
-    {Class, preview_term(Value, MaxBytes)};
-preview_trace_data(#tr{event = call, data = Args}, MaxBytes)
-  when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES, length(Args) * ?MIN_PREVIEW_BYTES =< MaxBytes ->
-    %% The argument list itself is never a string.
-    preview_list(Args, MaxBytes, 0);
-preview_trace_data(#tr{data = Data}, MaxBytes) ->
-    preview_term(Data, MaxBytes).
+preview_trace_data(#tr{event = exception, data = {Class, Value}}, MaxBytes, MaxLevel) when is_atom(Class) ->
+    {Class, preview_term(Value, MaxBytes, 0, MaxLevel)};
+preview_trace_data(#tr{event = call, data = Args}, MaxBytes, MaxLevel)
+  when MaxLevel > 1, length(Args) * ?MIN_PREVIEW_BYTES =< MaxBytes ->
+    preview_list(Args, MaxBytes, 0, MaxLevel - 1);
+preview_trace_data(#tr{data = Data}, MaxBytes, MaxLevel) ->
+    preview_term(Data, MaxBytes, 0, MaxLevel).
 
 preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES ->
     %% A fixed print depth would truncate long binaries even with a larger budget.
