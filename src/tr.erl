@@ -37,6 +37,7 @@
 %% API - utilities
 -export([match_data/2, contains_data/2, contains_val/2, match_val/2,
          compile_pred/2, pred_fun/1, preds/0, delete_pred/1,
+         compile_selector/2, selector_fun/1, selectors/0, delete_selector/1,
          records/1, do/1,
          lookup/1, lookup/2,
          next/1, seq_next/1, next/2, prev/1, seq_prev/1, prev/2,
@@ -91,6 +92,8 @@
 -type pred_name() :: atom().
 -type preds() :: #{pred_name() => binary()}.
 
+-type selector_name() :: atom().
+-type selectors() :: #{selector_name() => binary()}.
 -type selector(Data) :: fun((tr()) -> Data).
 %% Trace selector function.
 %%
@@ -114,7 +117,7 @@
 
 -type state() :: #{tab := table(),
                    generation := reference(),
-                   preds := preds(),
+                   funs := #{pred := preds(), selector := selectors()},
                    limit := limit(),
                    trace := none | trace_spec(),
                    tracer_pid := none | pid()}.
@@ -624,7 +627,7 @@ incomplete_ranges(#{pid_states := States}, Output) when Output =:= all; Output =
 %% The statistics are sorted according to {@link acc_time()}, descending.
 %% @see sorted_call_stat/1
 %% @see print_sorted_call_stat/2
--spec print_sorted_call_stat(selector(_)) -> ok.
+-spec print_sorted_call_stat(selector_name() | selector(_)) -> ok.
 print_sorted_call_stat(KeyF) ->
     pretty_print_tuple_list(sorted_call_stat(KeyF)).
 
@@ -632,7 +635,7 @@ print_sorted_call_stat(KeyF) ->
 %%
 %% The results can be sorted by call count or acc/own time, descending or ascending.
 %% @see sorted_call_stat/2
--spec print_sorted_call_stat(selector(_), sorted_call_stat_options()) -> ok.
+-spec print_sorted_call_stat(selector_name() | selector(_), sorted_call_stat_options()) -> ok.
 print_sorted_call_stat(KeyF, Options) ->
     pretty_print_tuple_list(sorted_call_stat(KeyF, Options)).
 
@@ -641,14 +644,14 @@ print_sorted_call_stat(KeyF, Options) ->
 %% The statistics are sorted according to {@link acc_time()}, descending.
 %% @see call_stat/1
 %% @see sorted_call_stat/2
--spec sorted_call_stat(selector(Key)) -> [{Key, call_count(), acc_time(), own_time()}].
+-spec sorted_call_stat(selector_name() | selector(Key)) -> [{Key, call_count(), acc_time(), own_time()}].
 sorted_call_stat(KeyF) ->
     sorted_call_stat(KeyF, #{}).
 
 %% @doc Returns sorted function call statistics for the selected traces from {@link tr_source()}.
 %%
 %% The results can be sorted by call count or acc/own time, descending or ascending.
--spec sorted_call_stat(selector(Key), sorted_call_stat_options()) ->
+-spec sorted_call_stat(selector_name() | selector(Key), sorted_call_stat_options()) ->
     [{Key, call_count(), acc_time(), own_time()}].
 sorted_call_stat(KeyF, Options) ->
     SortBy = maps:get(sort_by, Options, acc_time),
@@ -665,15 +668,16 @@ sorted_call_stat(KeyF, Options) ->
 %% @doc Returns call time statistics for traces selected from `tab()'.
 %%
 %% @see call_stat/2
--spec call_stat(selector(Key)) -> call_stat_result(Key).
+-spec call_stat(selector_name() | selector(Key)) -> call_stat_result(Key).
 call_stat(KeyF) ->
     call_stat(KeyF, #{}).
 
 %% @doc Returns call time statistics for traces selected from {@link tr_source()}.
 %%
 %% Calls are aggregated by `Key' returned by `KeyF'.
--spec call_stat(selector(Key), call_stat_options()) -> call_stat_result(Key).
-call_stat(KeyF, Options) ->
+-spec call_stat(selector_name() | selector(Key), call_stat_options()) -> call_stat_result(Key).
+call_stat(Selector, Options) ->
+    KeyF = selector_fun(Selector),
     Tab = tab(Options),
     Filter = maps:get(filter, Options, all),
     {ProcessStates, Stat, Filter} = foldl(fun(Tr, State) -> call_stat_step(KeyF, Tr, State) end,
@@ -706,22 +710,13 @@ field_name({record_field, _, {atom, _, Name}, _}) -> Name;
 field_name({typed_record_field, Field, _}) -> field_name(Field).
 
 -spec compile_pred(pred_name(), binary()) -> pred(term()) | {error, already_exists}.
-compile_pred(Name, Source) when is_atom(Name) ->
-    case gen_server:call(?MODULE, {compile_pred, Name, Source}) of
-        {error, already_exists} = Error -> Error;
-        {error, Reason} -> error(Reason);
-        Pred -> Pred
-    end.
+compile_pred(Name, Source) ->
+    compile_fun(pred, Name, Source).
 
 -spec pred_fun(pred_name()) -> pred(term());
               (pred(T)) -> pred(T).
-pred_fun(Name) when is_atom(Name) ->
-    case gen_server:call(?MODULE, {pred, Name}) of
-        {error, not_found} -> error(not_found, [Name]);
-        Pred -> Pred
-    end;
-pred_fun(F) when is_function(F, 1) ->
-    F.
+pred_fun(Pred) ->
+    resolve_fun(pred, Pred).
 
 -spec pred_from_options(prev_next_options() | filter_prev_next_options()) -> pred(tr()).
 pred_from_options(Options) ->
@@ -729,16 +724,48 @@ pred_from_options(Options) ->
 
 -spec preds() -> preds().
 preds() ->
-    gen_server:call(?MODULE, preds).
+    gen_server:call(?MODULE, {list_funs, pred}).
 
 -spec delete_pred(pred_name()) -> ok | {error, not_found}.
 delete_pred(Name) when is_atom(Name) ->
-    gen_server:call(?MODULE, {delete_pred, Name}).
+    gen_server:call(?MODULE, {delete_fun, pred, Name}).
 
-pred_module(Name) ->
-    list_to_atom("tr_compiled_pred_" ++ atom_to_list(Name)).
+-spec compile_selector(selector_name(), binary()) -> selector(term()) | {error, already_exists}.
+compile_selector(Name, Source) ->
+    compile_fun(selector, Name, Source).
 
-parse_pred(Source) ->
+-spec selector_fun(selector_name()) -> selector(term());
+                  (selector(Key)) -> selector(Key).
+selector_fun(Selector) ->
+    resolve_fun(selector, Selector).
+
+-spec selectors() -> selectors().
+selectors() ->
+    gen_server:call(?MODULE, {list_funs, selector}).
+
+-spec delete_selector(selector_name()) -> ok | {error, not_found}.
+delete_selector(Name) when is_atom(Name) ->
+    gen_server:call(?MODULE, {delete_fun, selector, Name}).
+
+compile_fun(Kind, Name, Source) when is_atom(Name) ->
+    case gen_server:call(?MODULE, {compile_fun, Kind, Name, Source}) of
+        {error, already_exists} = Error -> Error;
+        {error, Reason} -> error(Reason);
+        F -> F
+    end.
+
+resolve_fun(Kind, Name) when is_atom(Name) ->
+    case gen_server:call(?MODULE, {get_fun, Kind, Name}) of
+        {error, not_found} -> error(not_found, [Name]);
+        F -> F
+    end;
+resolve_fun(_, F) when is_function(F, 1) ->
+    F.
+
+compiled_module(Kind, Name) ->
+    list_to_atom("tr_compiled_" ++ atom_to_list(Kind) ++ "_" ++ atom_to_list(Name)).
+
+parse_fun(Kind, Source) ->
     {ok, Tokens, Line} = erl_scan:string(unicode:characters_to_list(Source)),
     Form = case lists:last(Tokens) of
                {dot, _} -> Tokens;
@@ -746,23 +773,23 @@ parse_pred(Source) ->
            end,
     {ok, [{'fun', Anno, {clauses, Clauses}}]} = erl_parse:parse_exprs(Form),
     [{clause, _, [_], _, _} | _] = Clauses,
-    {function, Anno, pred, 1, Clauses}.
+    {function, Anno, Kind, 1, Clauses}.
 
-compile_pred_module(Mod, Source) ->
+compile_fun_module(Kind, Mod, Source) ->
     Anno = erl_anno:new(1),
     Defaults = #{mfa => no_mfa, info => no_info},
     Fields = [{record_field, Anno, {atom, Anno, Field},
                erl_parse:abstract(maps:get(Field, Defaults, undefined))}
               || Field <- record_info(fields, tr)],
     Forms = [{attribute, Anno, module, Mod},
-             {attribute, Anno, export, [{pred, 1}]},
+             {attribute, Anno, export, [{Kind, 1}]},
              {attribute, Anno, record, {tr, Fields}},
-             parse_pred(Source)],
+             parse_fun(Kind, Source)],
     {ok, Mod, Beam} = compile:forms(Forms, [binary, return_errors]),
     Beam.
 
-purge_pred(Name) ->
-    Mod = pred_module(Name),
+purge_fun(Kind, Name) ->
+    Mod = compiled_module(Kind, Name),
     code:purge(Mod),
     code:delete(Mod),
     code:purge(Mod).
@@ -1087,11 +1114,12 @@ init(Opts) ->
     Limit = maps:get(limit, Opts, application:get_env(erlang_doctor, limit, infinity)),
     create_tab(Tab),
     {ok, #{tab => Tab, generation => make_ref(), limit => Limit,
-           preds => #{}, trace => none, tracer_pid => none}}.
+           funs => #{pred => #{}, selector => #{}},
+           trace => none, tracer_pid => none}}.
 
 %% @private
 -spec handle_call(any(), {pid(), any()}, state()) ->
-          {reply, ok | table() | table_info() | preds() | pred(term()) |
+          {reply, ok | table() | table_info() | preds() | selectors() | pred(term()) | selector(term()) |
                   {ok, table()} | {error, any()}, state()}.
 handle_call({start_trace, call, Spec}, _From, State = #{trace := none, tracer_pid := none}) ->
     {reply, ok, start_trace(State, Spec)};
@@ -1106,35 +1134,39 @@ handle_call({stop_trace, call}, _From, State = #{trace := #{}}) ->
 handle_call(clean, _From, State = #{tab := Tab}) ->
     ets:delete_all_objects(Tab),
     {reply, ok, State#{generation := make_ref()}};
-handle_call({compile_pred, Name, _Source}, _From, State = #{preds := Preds})
-  when is_map_key(Name, Preds) ->
+handle_call({compile_fun, Kind, Name, _Source}, _From, State = #{funs := Funs})
+  when is_map_key(Name, map_get(Kind, Funs)) ->
     {reply, {error, already_exists}, State};
-handle_call({compile_pred, Name, Source}, _From, State = #{preds := Preds}) ->
+handle_call({compile_fun, Kind, Name, Source}, _From, State = #{funs := Funs}) ->
+    Sources = maps:get(Kind, Funs),
     try
-        Mod = pred_module(Name),
-        Beam = compile_pred_module(Mod, Source),
+        Mod = compiled_module(Kind, Name),
+        Beam = compile_fun_module(Kind, Mod, Source),
         code:load_binary(Mod, atom_to_list(Mod) ++ ".erl", Beam)
     of
-        {module, Mod} -> {reply, fun Mod:pred/1, State#{preds := Preds#{Name => Source}}};
+        {module, Mod} ->
+            Updated = Funs#{Kind := Sources#{Name => Source}},
+            {reply, fun Mod:Kind/1, State#{funs := Updated}};
         {error, _} = Error -> {reply, Error, State}
     catch
         error:Reason -> {reply, {error, Reason}, State}
     end;
-handle_call({pred, Name}, _From, State = #{preds := Preds}) ->
-    case maps:is_key(Name, Preds) of
+handle_call({get_fun, Kind, Name}, _From, State = #{funs := Funs}) ->
+    case maps:is_key(Name, maps:get(Kind, Funs)) of
         true ->
-            Mod = pred_module(Name),
-            {reply, fun Mod:pred/1, State};
+            Mod = compiled_module(Kind, Name),
+            {reply, fun Mod:Kind/1, State};
         false ->
             {reply, {error, not_found}, State}
     end;
-handle_call(preds, _From, State = #{preds := Preds}) ->
-    {reply, Preds, State};
-handle_call({delete_pred, Name}, _From, State = #{preds := Preds})
-  when is_map_key(Name, Preds) ->
-    purge_pred(Name),
-    {reply, ok, State#{preds := maps:remove(Name, Preds)}};
-handle_call({delete_pred, _Name}, _From, State) ->
+handle_call({list_funs, Kind}, _From, State = #{funs := Funs}) ->
+    {reply, maps:get(Kind, Funs), State};
+handle_call({delete_fun, Kind, Name}, _From, State = #{funs := Funs})
+  when is_map_key(Name, map_get(Kind, Funs)) ->
+    purge_fun(Kind, Name),
+    Sources = maps:remove(Name, maps:get(Kind, Funs)),
+    {reply, ok, State#{funs := Funs#{Kind := Sources}}};
+handle_call({delete_fun, _Kind, _Name}, _From, State) ->
     {reply, {error, not_found}, State};
 handle_call({dump, File}, _From, State = #{tab := Tab}) ->
     Reply = ets:tab2file(Tab, File),
@@ -1190,10 +1222,12 @@ handle_info(Msg, State) ->
 
 %% @private
 -spec terminate(any(), state()) -> ok.
-terminate(_Reason, State = #{preds := Preds}) ->
+terminate(_Reason, State = #{funs := Funs}) ->
     try stop_trace(State)
     after
-        lists:foreach(fun purge_pred/1, maps:keys(Preds))
+        maps:foreach(fun(Kind, Sources) ->
+            maps:foreach(fun(Name, _) -> purge_fun(Kind, Name) end, Sources)
+        end, Funs)
     end,
     ok.
 

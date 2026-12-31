@@ -70,6 +70,7 @@ groups() ->
              match,
              compile_pred,
              named_preds,
+             named_selectors,
              records,
              do,
              lookup,
@@ -160,6 +161,7 @@ stop_with_running_preds(_Config) ->
     ok = application:start(erlang_doctor),
     try
         start_blocked_pred(on_stop),
+        tr:compile_selector(on_stop, <<"fun(#tr{mfa = MFA}) -> MFA end">>),
         start_blocked_pred(on_delete),
         ok = tr:delete_pred(on_delete),
         ?assertNot(code:is_loaded(tr_compiled_pred_on_delete)),
@@ -167,6 +169,8 @@ stop_with_running_preds(_Config) ->
     after
         ok = application:stop(erlang_doctor)
     end,
+    ?assertNot(code:is_loaded(tr_compiled_selector_on_stop)),
+    ?assertNot(erlang:check_old_code(tr_compiled_selector_on_stop)),
     ?assertNot(code:is_loaded(tr_compiled_pred_on_stop)),
     ?assertNot(erlang:check_old_code(tr_compiled_pred_on_stop)).
 
@@ -490,6 +494,35 @@ records(Config) ->
     after
         code:del_path(Dir)
     end.
+
+named_selectors(_Config) ->
+    Source = <<"fun(#tr{mfa = {mod, foo, 4}, data = [_, Arg, {Key, _}, _]}) -> {Arg, Key} end">>,
+    Pred = tr:compile_pred(grouping, <<"fun(_) -> true end">>),
+    KeyF = tr:compile_selector(grouping, Source),
+    ?assertEqual(KeyF, tr:selector_fun(grouping)),
+    ?assertEqual(KeyF, tr:selector_fun(KeyF)),
+    ?assertEqual({error, already_exists}, tr:compile_selector(grouping, <<"invalid">>)),
+    ?assertError(_, tr:compile_selector(invalid, <<"fun(_) -> Unbound end">>)),
+    ok = tr:clean(),
+    ?assertEqual(#{grouping => Source}, tr:selectors()),
+
+    Call = #tr{event = call, pid = self(), mfa = {mod, foo, 4}, data = [a, b, {c, d}, e]},
+    Return = Call#tr{event = return, data = ok},
+    Other = Call#tr{mfa = {mod, bar, 4}},
+    Traces = [Call#tr{ts = 1}, Return#tr{ts = 4},
+              Other#tr{ts = 5}, Other#tr{event = return, ts = 8},
+              Call#tr{ts = 9, data = [x, b, {c, y}, z]}, Return#tr{ts = 13}],
+    Options = #{tab => Traces},
+    ?assertEqual(#{{b, c} => {2, 7, 7}}, tr:call_stat(grouping, Options)),
+    ?assertEqual([{{b, c}, 2, 7, 7}], tr:sorted_call_stat(grouping, Options#{filter => complete})),
+    ?assertEqual(tr:call_stat(KeyF), tr:call_stat(grouping)),
+
+    ok = tr:delete_selector(grouping),
+    ?assertNot(code:is_loaded(tr_compiled_selector_grouping)),
+    ?assertEqual({error, not_found}, tr:delete_selector(grouping)),
+    ?assertError(not_found, tr:call_stat(grouping)),
+    ?assertEqual(Pred, tr:pred_fun(grouping)),
+    ok = tr:delete_pred(grouping).
 
 named_preds(_Config) ->
     [T1, T2 | _] = trace_fib3(),
