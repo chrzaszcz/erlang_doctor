@@ -45,7 +45,7 @@
          mfargs/2,
          ts/1,
          to_map/1,
-         to_preview/3]).
+         to_preview/3, preview/4]).
 
 %% gen_server callbacks
 -export([init/1,
@@ -832,7 +832,7 @@ preview_tuple(T, Budget, ElemLevel, LevelsLeft) ->
     list_to_tuple(preview_list(tuple_to_list(T), Budget, ElemLevel, LevelsLeft)).
 
 preview_map(M, Remaining, Level, LevelsLeft) ->
-    {Keys, Values} = lists:unzip(maps:to_list(maps:iterator(M, ordered))),
+    {Keys, Values} = lists:unzip(ordered_pairs(M)),
     Budgets = distribute_budget(lists:map(fun term_size/1, Keys ++ Values), Remaining),
     {KeyBudgets, ValueBudgets} = lists:split(map_size(M), Budgets),
     KeyPreviews = preview_elements(Keys, KeyBudgets, Level + 1, LevelsLeft),
@@ -1010,6 +1010,22 @@ to_preview(#tr{} = Tr, MaxBytes, MaxLevel)
       data => preview_trace_data(Tr, MaxBytes, MaxLevel),
       ts => list_to_binary(ts(Tr)),
       info => preview_info(Tr#tr.info)}.
+
+-spec preview(tr() | index(), nonempty_list(pos_integer()), pos_integer(), pos_integer()) ->
+    binary() | list() | tuple() | map().
+preview(Index, [_ | _] = Path, MaxBytes, MaxLevel) when is_integer(Index) ->
+    preview(lookup(Index), Path, MaxBytes, MaxLevel);
+preview(#tr{data = Data}, [_ | _] = Path, MaxBytes, MaxLevel)
+  when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES, is_integer(MaxLevel), MaxLevel >= 1 ->
+    preview_term(at_path(Data, Path), MaxBytes, 0, MaxLevel).
+
+at_path(Data, []) -> Data;
+at_path(T, [I | Rest]) when is_tuple(T) -> at_path(element(I, T), Rest);
+at_path(L, [I | Rest]) when is_list(L) -> at_path(lists:nth(I, L), Rest);
+at_path(M, [_ | _] = Path) when is_map(M) -> at_path(ordered_pairs(M), Path).
+
+ordered_pairs(M) ->
+    maps:to_list(maps:iterator(M, ordered)).
 
 preview_info({Pid, Exists}) when is_pid(Pid) -> {list_to_binary(pid_to_list(Pid)), Exists};
 preview_info(Info) -> Info.

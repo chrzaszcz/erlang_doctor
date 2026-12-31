@@ -76,6 +76,7 @@ groups() ->
              prev,
              to_map,
              to_preview,
+             preview,
              preview_levels,
              preview_args,
              preview_boundaries,
@@ -516,6 +517,7 @@ do(_Config) ->
 lookup(_Config) ->
     trace_interleaved(),
     T = tr:lookup(1),
+    ?assertEqual(list_to_binary(pid_to_list(self())), tr:preview(1, [1], 64, 2)),
     ?assertEqual(tr:to_map(T), tr:lookup(1, #{trace_format => map})),
     ?assertEqual(tr:to_preview(T, 64, 1), tr:lookup(1, #{trace_format => {preview, 64, 1}})),
     [?assertError({case_clause, Format}, tr:lookup(1, #{trace_format => Format}))
@@ -603,6 +605,15 @@ to_preview(_Config) ->
     ?assertMatch(#{data := {error, <<"badarg">>}}, tr:to_preview(Exception, 6, 100)),
     %% The byte limit cuts through é, so the preview ends before it.
     ?assertMatch(#{data := <<"\"caf...">>}, tr:to_preview(Trace, 8, 100)).
+
+preview(_Config) ->
+    T = #tr{event = call, data = [{ok, #{10 => ten, 2 => [foo, bar]}}]},
+    ?assertEqual(<<"10">>, tr:preview(T, [1, 2, 2, 1], 64, 1)),
+    ?assertEqual(<<"bar">>, tr:preview(T, [1, 2, 1, 2, 2], 3, 1)),
+    ?assertEqual([<<"foo">>, <<"bar">>], tr:preview(T, [1, 2, 1, 2], 64, 2)),
+    ?assertEqual({<<"10">>, <<"ten">>}, tr:preview(T, [1, 2, 2], 64, 2)),
+    ?assertException(error, _, tr:preview(T, [], 64, 2)),
+    ?assertException(error, _, tr:preview(T, [2], 64, 2)).
 
 preview_levels(_Config) ->
     Trace = #tr{index = 1, pid = self(), event = return, data = {ok, [a, b]}, ts = 1},
