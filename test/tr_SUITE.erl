@@ -591,11 +591,12 @@ to_preview(_Config) ->
     Send = Trace#tr{event = send, info = {list_to_pid("<0.115.0>"), false}},
     ?assertMatch(#{pid := Pid, info := {<<"<0.115.0>">>, false}}, tr:to_preview(Send, 20, 100)),
     Nested = [{ok, #{key => "ABC"}}, [1, 2]],
-    ?assertEqual([{<<"ok">>, #{<<"key">> => <<"\"ABC\"">>}}, [<<"1">>, <<"2">>]],
+    ?assertEqual([{<<"ok">>, #{map => [{<<"key">>, <<"\"ABC\"">>}]}}, [<<"1">>, <<"2">>]],
                  maps:get(data, tr:to_preview(Trace#tr{data = Nested}, 256, 100))),
-    %% Both keys truncate to the same preview. Preserve the map as text.
+    %% Preserve both entries even when the key previews coincide.
     Collision = Trace#tr{data = #{long_key_one => a, long_key_two => b}},
-    ?assert(is_binary(maps:get(data, tr:to_preview(Collision, 39, 100)))),
+    ?assertEqual(#{map => [{<<"...">>, <<"a">>}, {<<"...">>, <<"b">>}]},
+                 maps:get(data, tr:to_preview(Collision, 39, 100))),
     ?assertError(function_clause, tr:to_preview(Trace, 2, 100)),
     ?assertMatch(#{data := <<"...">>}, tr:to_preview(Trace, 3, 100)),
     Exception = Trace#tr{event = exception, data = {error, badarg}},
@@ -613,8 +614,8 @@ preview_levels(_Config) ->
     ?assertEqual({<<"ok">>, [<<"a">>, <<"b">>]}, Preview(Trace, 3)),
     %% Map keys and values have different indentation but the same nesting level.
     Map = Trace#tr{data = #{{key} => {value}}},
-    ?assertEqual(#{<<"{key}">> => <<"{value}">>}, Preview(Map, 2)),
-    ?assertEqual(#{{<<"key">>} => {<<"value">>}}, Preview(Map, 3)),
+    ?assertEqual(#{map => [{<<"{key}">>, <<"{value}">>}]}, Preview(Map, 2)),
+    ?assertEqual(#{map => [{{<<"key">>}, {<<"value">>}}]}, Preview(Map, 3)),
     Call = Trace#tr{event = call, data = [{a, b}]},
     ?assertEqual(<<"[{a,b}]">>, Preview(Call, 1)),
     ?assertEqual([<<"{a,b}">>], Preview(Call, 2)),
@@ -651,17 +652,17 @@ preview_boundaries(_Config) ->
        {{abc}, {<<"abc">>}, 9},
        {[abc, def], [<<"abc">>, <<"def">>], 16},
        {{abc, def}, {<<"abc">>, <<"def">>}, 16},
-       {#{abc => def}, #{<<"abc">> => <<"def">>}, 21},
-       {#{abc => def, ghi => jkl}, #{<<"abc">> => <<"def">>, <<"ghi">> => <<"jkl">>}, 39}]),
+       {#{abc => def}, #{map => [{<<"abc">>, <<"def">>}]}, 21},
+       {#{abc => def, ghi => jkl}, #{map => [{<<"abc">>, <<"def">>}, {<<"ghi">>, <<"jkl">>}]}, 39}]),
     ?assertEqual({[<<"abc">>]}, Preview({[abc]}, 19)),
     ?assert(is_binary(element(1, Preview({[abc]}, 18)))),
     %% Equal-sized terms get equal budgets. The key needs 13 bytes at level 1,
     %% while the value needs 17 at level 2.
     Map = #{{abc} => {def}},
-    [{Key, Value}] = maps:to_list(Preview(Map, 41)),
+    #{map := [{Key, Value}]} = Preview(Map, 41),
     ?assertEqual({<<"abc">>}, Key),
     ?assert(is_binary(Value)),
-    ?assertEqual(#{{<<"abc">>} => {<<"def">>}}, Preview(Map, 49)).
+    ?assertEqual(#{map => [{{<<"abc">>}, {<<"def">>}}]}, Preview(Map, 49)).
 
 preview_budget(_Config) ->
     Trace = #tr{index = 1, pid = self(), event = recv, ts = 1},
@@ -677,16 +678,16 @@ preview_budget(_Config) ->
 
 multiline_preview(Text, _) when is_binary(Text) -> Text;
 multiline_preview({}, _) -> "{}";
-multiline_preview(Map, _) when map_size(Map) =:= 0 -> "#{}";
+multiline_preview(#{map := []}, _) -> "#{}";
 multiline_preview(Term, Indent) ->
     Next = ["  ", Indent],
     {Open, Items, Close} = case Term of
         L when is_list(L) -> {"[", [multiline_preview(E, Next) || E <- L], "]"};
         T when is_tuple(T) -> {"{", [multiline_preview(E, Next) || E <- tuple_to_list(T)], "}"};
-        M when is_map(M) ->
+        #{map := Entries} ->
             ValueIndent = ["  ", Next],
             Pairs = [[multiline_preview(K, Next), " =>\n", ValueIndent, multiline_preview(V, ValueIndent)]
-                     || {K, V} <- maps:to_list(M)],
+                     || {K, V} <- Entries],
             {"#{", Pairs, "}"}
     end,
     [Open, "\n", Next, lists:join([",\n", Next], Items), "\n", Indent, Close].

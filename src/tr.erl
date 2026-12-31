@@ -810,12 +810,12 @@ preview_term(T, Budget, Level, LevelsLeft) when is_integer(Budget), tuple_size(T
         false -> preview_data(T, Budget)
     end;
 preview_term(M, Budget, _, _) when is_integer(Budget), Budget >= ?MIN_PREVIEW_BYTES, map_size(M) =:= 0 ->
-    M;
+    #{map => []};
 preview_term(M, Budget, Level, LevelsLeft) when is_integer(Budget), map_size(M) > 0 ->
     Size = map_size(M),
     Remaining = Budget - map_overhead(Size, Level),
     case Remaining >= Size * 2 * ?MIN_PREVIEW_BYTES of
-        true -> preview_map(M, Remaining, Level, Budget, LevelsLeft - 1);
+        true -> preview_map(M, Remaining, Level, LevelsLeft - 1);
         false -> preview_data(M, Budget)
     end;
 preview_term(Data, Budget, _, _) ->
@@ -831,18 +831,13 @@ preview_elements(L, Budgets, ElemLevel, LevelsLeft) ->
 preview_tuple(T, Budget, ElemLevel, LevelsLeft) ->
     list_to_tuple(preview_list(tuple_to_list(T), Budget, ElemLevel, LevelsLeft)).
 
-preview_map(M, Remaining, Level, Budget, LevelsLeft) ->
-    {Keys, Values} = lists:unzip(maps:to_list(M)),
+preview_map(M, Remaining, Level, LevelsLeft) ->
+    {Keys, Values} = lists:unzip(maps:to_list(maps:iterator(M, ordered))),
     Budgets = distribute_budget(lists:map(fun term_size/1, Keys ++ Values), Remaining),
     {KeyBudgets, ValueBudgets} = lists:split(map_size(M), Budgets),
     KeyPreviews = preview_elements(Keys, KeyBudgets, Level + 1, LevelsLeft),
     ValuePreviews = preview_elements(Values, ValueBudgets, Level + 2, LevelsLeft),
-    Preview = maps:from_list(lists:zip(KeyPreviews, ValuePreviews)),
-    %% Distinct keys can have identical previews. Avoid silently dropping entries.
-    case map_size(Preview) =:= map_size(M) of
-        true -> Preview;
-        false -> preview_data(M, Budget)
-    end.
+    #{map => lists:zip(KeyPreviews, ValuePreviews)}.
 
 -define(INDENT_SIZE, 2).
 
