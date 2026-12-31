@@ -1196,7 +1196,15 @@ sorted_call_stat_options(_Config) ->
     Options = #{tab => Traces, filter => complete, sort_by => count},
     ?assertEqual([Fact0, Fact1], tr:sorted_call_stat(KeyF, Options)),
     ?assertEqual([Fact1, Fact0], tr:sorted_call_stat(KeyF, Options#{order => asc})),
-    ?assertEqual([Fact1], tr:sorted_call_stat(KeyF, Options#{order => asc, limit => 1})).
+    Limited = Options#{order => asc, limit => 1},
+    ?assertEqual([Fact1], tr:sorted_call_stat(KeyF, Limited)),
+    ?assertEqual([setelement(1, Fact1, <<"{sleepy_factorial,[1]}">>)],
+                 tr:sorted_call_stat(KeyF, Limited#{key_format => {preview, 1024, 1}})),
+    ?assertEqual([setelement(1, Fact1, {<<"sleepy_factorial">>, [<<"1">>]})],
+                 tr:sorted_call_stat(KeyF, Limited#{key_format => {preview, 1024, 3}})),
+    %% Distinct keys with identical previews still have separate statistics.
+    ?assertEqual([setelement(1, Fact0, <<"...">>), setelement(1, Fact1, <<"...">>)],
+                 tr:sorted_call_stat(KeyF, Options#{key_format => {preview, 3, 1}})).
 
 dump_and_load(_Config) ->
     DumpFile = "dump",

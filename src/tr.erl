@@ -67,6 +67,7 @@
              ts :: integer(),
              info = no_info :: recipient() | no_info}).
 
+-define(MIN_PREVIEW_BYTES, 3).
 -define(is_return(Event), (Event =:= return orelse Event =:= exception)).
 -define(is_msg(Event), (Event =:= send orelse Event =:= recv)).
 
@@ -213,6 +214,7 @@
 -type tb_acc() :: tb_acc_tree() | tb_acc_list().
 
 -type sorted_call_stat_options() :: #{sort_by => call_stat_field(),
+                                      key_format => {preview, pos_integer(), pos_integer()},
                                       order => order(),
                                       limit => limit(),
                                       tab => tr_source(),
@@ -652,7 +654,7 @@ sorted_call_stat(KeyF) ->
 %%
 %% The results can be sorted by call count or acc/own time, descending or ascending.
 -spec sorted_call_stat(selector_name() | selector(Key), sorted_call_stat_options()) ->
-    [{Key, call_count(), acc_time(), own_time()}].
+    [{Key | binary() | list() | tuple() | map(), call_count(), acc_time(), own_time()}].
 sorted_call_stat(KeyF, Options) ->
     SortBy = maps:get(sort_by, Options, acc_time),
     Stat = sort_call_stat(SortBy, call_stat(KeyF, maps:with([tab, filter], Options))),
@@ -660,9 +662,17 @@ sorted_call_stat(KeyF, Options) ->
                       asc -> Stat;
                       desc -> lists:reverse(Stat)
                   end,
-    case maps:get(limit, Options, infinity) of
-        infinity -> OrderedStat;
-        Limit when is_integer(Limit), Limit > 0 -> lists:sublist(OrderedStat, Limit)
+    Rows = case maps:get(limit, Options, infinity) of
+               infinity -> OrderedStat;
+               Limit when is_integer(Limit), Limit > 0 -> lists:sublist(OrderedStat, Limit)
+           end,
+    case Options of
+        #{} when not is_map_key(key_format, Options) -> Rows;
+        #{key_format := {preview, MaxBytes, MaxLevel}}
+          when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES,
+               is_integer(MaxLevel), MaxLevel >= 1 ->
+            [{preview_term(Key, MaxBytes, 0, MaxLevel), Count, Acc, Own}
+             || {Key, Count, Acc, Own} <- Rows]
     end.
 
 %% @doc Returns call time statistics for traces selected from `tab()'.
@@ -831,8 +841,6 @@ match_val_fun(Pred, Val) ->
                     false
             end
     end.
-
--define(MIN_PREVIEW_BYTES, 3).
 
 %% @doc Preview a term with a budget of at least three bytes.
 %% Non-printable lists, tuples and maps expand into nested previews while the budget allows.
