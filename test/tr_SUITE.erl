@@ -70,6 +70,7 @@ groups() ->
              match,
              compile_pred,
              named_preds,
+             records,
              do,
              lookup,
              next,
@@ -473,6 +474,22 @@ compile_pred(_Config) ->
     IsReturn = tr:compile_pred(events, Returns),
     ?assert(IsReturn(#tr{event = return})),
     ok = tr:delete_pred(events).
+
+records(Config) ->
+    ?assertEqual(#{tr => record_info(fields, tr), node => record_info(fields, node)},
+                 tr:records(?MODULE)),
+    ?assertEqual(#{}, tr:records(tr_helper)),
+    ?assertEqual({error, module_not_found}, tr:records(tr_missing_module)),
+    Dir = proplists:get_value(priv_dir, Config),
+    Module = tr_no_debug_info,
+    {ok, Module, Beam} = compile:forms([{attribute, 1, module, Module}], [no_debug_info]),
+    ok = file:write_file(filename:join(Dir, "tr_no_debug_info.beam"), Beam),
+    true = code:add_patha(Dir),
+    try
+        ?assertEqual({error, no_abstract_code}, tr:records(Module))
+    after
+        code:del_path(Dir)
+    end.
 
 named_preds(_Config) ->
     [T1, T2 | _] = trace_fib3(),

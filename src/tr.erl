@@ -37,7 +37,7 @@
 %% API - utilities
 -export([match_data/2, contains_data/2, contains_val/2, match_val/2,
          compile_pred/2, pred_fun/1, preds/0, delete_pred/1,
-         do/1,
+         records/1, do/1,
          lookup/1, lookup/2,
          next/1, seq_next/1, next/2, prev/1, seq_prev/1, prev/2,
          app_modules/1,
@@ -684,6 +684,26 @@ call_stat(KeyF, Options) ->
     end.
 
 %% API - utilities
+
+-spec records(module()) -> #{atom() => [atom()]} | {error, module_not_found | no_abstract_code}.
+records(Module) when is_atom(Module) ->
+    case code:get_object_code(Module) of
+        {Module, Beam, _} -> read_records(Beam);
+        error -> {error, module_not_found}
+    end.
+
+read_records(Beam) ->
+    case beam_lib:chunks(Beam, [abstract_code]) of
+        {ok, {_, [{abstract_code, {_, Forms}}]}} ->
+            maps:from_list([{Name, [field_name(F) || F <- Fields]}
+                            || {attribute, _, record, {Name, Fields}} <- Forms]);
+        _ ->
+            {error, no_abstract_code}
+    end.
+
+field_name({record_field, _, {atom, _, Name}}) -> Name;
+field_name({record_field, _, {atom, _, Name}, _}) -> Name;
+field_name({typed_record_field, Field, _}) -> field_name(Field).
 
 -spec compile_pred(pred_name(), binary()) -> pred(term()) | {error, already_exists}.
 compile_pred(Name, Source) when is_atom(Name) ->
