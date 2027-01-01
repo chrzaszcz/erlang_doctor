@@ -1492,6 +1492,8 @@ add_tb([], Tree, Output, _Format) when Output =:= longest;
                                        Output =:= all -> Tree;
 add_tb([Call | Rest], Tree, Output, Format) ->
     case lists:keyfind(Call, 1, Tree) of
+        {Call, []} when Output =:= shortest ->
+            Tree;
         {Call, SubTree} ->
             lists:keyreplace(Call, 1, Tree, {Call, add_tb(Rest, SubTree, Output, Format)});
         false ->

@@ -808,6 +808,7 @@ tb(_Config) ->
     ?MODULE:fib(4),
     wait_for_traces(18),
     tr:stop_tracing(),
+    ?assertMatch([[#tr{data = [4]}]], tr:tracebacks(fun(#tr{event = call}) -> true end)),
     TBs = tr:tracebacks(fun(#tr{event = return, data = N}) when N < 2 -> true end),
     ct:pal("~p~n", [TBs]),
     ?assertMatch([[#tr{data = [2]}, #tr{data = [3]}, #tr{data = [4]}],
