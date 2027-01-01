@@ -482,10 +482,10 @@ filter_from(_, _, #{max_returned := 0}) -> [];
 filter_from(Dir, Index, Options) when is_integer(Index) ->
     Tab = tab(Options),
     Opts = Options#{pred => pred_from_options(Options)},
-    State = #{index => Index, scanned => 0, returned => 0, traces => []},
+    State = #{iter => fold_next({Tab, Index, Dir}), scanned => 0, returned => 0, traces => []},
     Filter = fun(T, S) -> filter_step(T, Opts, S) end,
-    F = fun(S) -> fold_step(Filter, Tab, Dir, S) end,
-    #{traces := Traces} = fold(F, fold_next(Tab, Dir, State)),
+    F = fun(S) -> fold_step(Filter, S) end,
+    #{traces := Traces} = fold(F, State),
     lists:reverse(Traces).
 
 filter_step(T, Opts = #{pred := Pred}, State = #{scanned := Scanned, returned := N, traces := Traces}) ->
@@ -590,9 +590,9 @@ range(From, Opts) when is_integer(From); is_record(From, tr) ->
     Tab = tab(Opts),
     #tr{event = call, index = Index, pid = Pid} = lookup_trace(From, Tab),
     Options = maps:merge(#{max_depth => infinity, output => all}, Opts),
-    State = #{index => Index, pid => Pid, depth => 0, count => 0, traces => []},
+    State = #{iter => {Tab, Index, asc}, pid => Pid, depth => 0, count => 0, traces => []},
     Step = fun(T, S) -> single_range_step(T, Options, S) end,
-    F = fun(S) -> fold_step(Step, Tab, asc, S) end,
+    F = fun(S) -> fold_step(Step, S) end,
     range_result(fold(F, State), Options);
 range(Pred, Options) when is_function(Pred, 1); is_atom(Pred) ->
     hd(ranges(Pred, Options)).
@@ -1431,13 +1431,14 @@ stop_skipping_messages(Pid, PidsTab) ->
 %% Filter tracebacks
 
 collect_tb_calls(T, Tab, Options) ->
-    State0 = #{index => T#tr.index, pid => T#tr.pid, depth => 0, acc_depth => 0, calls => []},
+    Iter0 = {Tab, T#tr.index, desc},
+    Iter = case T#tr.event of
+               call -> Iter0;
+               _ -> fold_next(Iter0)
+           end,
+    State = #{iter => Iter, pid => T#tr.pid, depth => 0, acc_depth => 0, calls => []},
     Step = fun(Tr, S) -> traceback_step(Tr, Options, S) end,
-    State = case T#tr.event of
-                call -> State0;
-                _ -> fold_next(Tab, desc, State0)
-            end,
-    F = fun(S) -> fold_step(Step, Tab, desc, S) end,
+    F = fun(S) -> fold_step(Step, S) end,
     fold(F, State).
 
 traceback_step(#tr{pid = P}, _, State = #{pid := Pid}) when P =/= Pid ->
@@ -1925,16 +1926,16 @@ fold(F, State) ->
             FinalState
     end.
 
-fold_next(Tab, asc, State = #{index := Index}) ->
-    State#{index := ets:next(Tab, Index)};
-fold_next(Tab, desc, State = #{index := Index}) ->
-    State#{index := ets:prev(Tab, Index)}.
+fold_next({Tab, Index, asc}) ->
+    {Tab, ets:next(Tab, Index), asc};
+fold_next({Tab, Index, desc}) ->
+    {Tab, ets:prev(Tab, Index), desc}.
 
-fold_step(F, Tab, Dir, State = #{index := Index}) ->
+fold_step(F, State = #{iter := {Tab, Index, _} = Iter}) ->
     case ets:lookup(Tab, Index) of
         [T] ->
             case F(T, State) of
-                {continue, S} -> {continue, fold_next(Tab, Dir, S)};
+                {continue, S} -> {continue, S#{iter := fold_next(Iter)}};
                 {stop, S} -> {stop, S}
             end;
         [] -> {stop, State}
