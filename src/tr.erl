@@ -159,6 +159,10 @@
 -type tr_source() :: table() | [tr()].
 %% Source of traces: an ETS table or a list of traces. Default: `tab()'.
 
+-type fold_iterator() :: [tr()] | {table(), index() | '$end_of_table', order()}.
+-type fold_state() :: #{iter := fold_iterator(), _ => _}.
+-type fold_continuation() :: {continue | stop, fold_state()}.
+
 -type range_options() :: #{tab => tr_source(),
                            max_depth => limit(),
                            max_traces => limit(),
@@ -549,12 +553,13 @@ tracebacks(Pred, Options) when is_map(Options) ->
     Output = maps:get(output, Options, shortest),
     Format = maps:get(format, Options, list),
     Limit = maps:get(limit, Options, infinity),
-    InitialState = #{tbs => [], call_stacks => #{},
+    InitialState = #{iter => fold_init(Tab), tbs => [], call_stacks => #{},
                      output => Output, format => Format,
                      count => 0, limit => Limit},
     PredF = pred_fun(Pred),
-    #{tbs := TBs} =
-        foldl(fun(T, State) -> tb_step(PredF, T, State) end, InitialState, Tab),
+    Step = fun(T, S) -> tb_step(PredF, T, S) end,
+    F = fun(S) -> fold_step(Step, S) end,
+    #{tbs := TBs} = fold(F, InitialState),
     finalize_tracebacks(TBs, Output, Format, Options).
 
 %% @doc Returns the root call of each {@link tb_tree()} from the provided list.
@@ -1457,22 +1462,25 @@ traceback_step(T = #tr{event = call}, Options, State = #{depth := Depth, acc_dep
 traceback_step(#tr{event = Event}, _, State = #{depth := Depth}) ->
     {continue, State#{depth := update_depth(Depth, Event)}}.
 
--spec tb_step(pred(tr()), tr(), map()) -> map().
+-spec tb_step(pred(tr()), tr(), fold_state()) -> fold_continuation().
+tb_step(_PredF, _T, State = #{count := Limit, limit := Limit}) ->
+    {stop, State};
 tb_step(PredF, T = #tr{pid = Pid, event = Event},
         State = #{tbs := TBs, call_stacks := CallStacks, output := Output, format := Format,
-                  count := Count, limit := Limit}) ->
+                  count := Count}) ->
     CallStack = maps:get(Pid, CallStacks, []),
     NewStack = update_call_stack(T, CallStack),
     NewState = State#{call_stacks := CallStacks#{Pid => NewStack}},
     case pred(PredF, T) of
-        true when Count < Limit ->
+        true ->
             TB = if Event =:= call -> NewStack;
                     ?is_return(Event) orelse ?is_msg(Event) -> CallStack
                  end,
-            NewState#{tbs := add_tb(lists:reverse(TB), TBs, Output, Format),
-                      count := Count + 1};
+            {continue,
+             NewState#{tbs := add_tb(lists:reverse(TB), TBs, Output, Format),
+                       count := Count + 1}};
         _ ->
-            NewState
+            {continue, NewState}
     end.
 
 -spec update_call_stack(tr(), [tr()]) -> [tr()].
@@ -1918,6 +1926,7 @@ update_depth(Depth, Event) when ?is_msg(Event) -> Depth.
 foldl(F, InitialState, List) when is_list(List) -> lists:foldl(F, InitialState, List);
 foldl(F, InitialState, Tab) -> ets:foldl(F, InitialState, Tab).
 
+-spec fold(fun((fold_state()) -> fold_continuation()), fold_state()) -> fold_state().
 fold(F, State) ->
     case F(State) of
         {continue, NewState} ->
@@ -1926,13 +1935,26 @@ fold(F, State) ->
             FinalState
     end.
 
+-spec fold_init(tr_source()) -> fold_iterator().
+fold_init(List) when is_list(List) -> List;
+fold_init(Tab) -> {Tab, ets:first(Tab), asc}.
+
+-spec fold_next(fold_iterator()) -> fold_iterator().
+fold_next([_ | Rest]) ->
+    Rest;
 fold_next({Tab, Index, asc}) ->
     {Tab, ets:next(Tab, Index), asc};
 fold_next({Tab, Index, desc}) ->
     {Tab, ets:prev(Tab, Index), desc}.
 
-fold_step(F, State = #{iter := {Tab, Index, _} = Iter}) ->
-    case ets:lookup(Tab, Index) of
+-spec fold_lookup(fold_iterator()) -> [tr()].
+fold_lookup([]) -> [];
+fold_lookup([T | _]) -> [T];
+fold_lookup({Tab, Index, _}) -> ets:lookup(Tab, Index).
+
+-spec fold_step(fun((tr(), fold_state()) -> fold_continuation()), fold_state()) -> fold_continuation().
+fold_step(F, State = #{iter := Iter}) ->
+    case fold_lookup(Iter) of
         [T] ->
             case F(T, State) of
                 {continue, S} -> {continue, S#{iter := fold_next(Iter)}};
