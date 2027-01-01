@@ -1095,6 +1095,11 @@ preview_trace_data(#tr{event = exception, data = {Class, Value}}, MaxBytes, MaxL
 preview_trace_data(#tr{event = call, data = Args}, MaxBytes, MaxLevel)
   when MaxLevel > 1, length(Args) * ?MIN_PREVIEW_BYTES =< MaxBytes ->
     preview_list(Args, MaxBytes, 0, MaxLevel - 1);
+preview_trace_data(#tr{event = call, data = Args}, MaxBytes, _) ->
+    case io_lib:printable_list(Args) of
+        true -> limit_preview_bytes(format_preview("~lp", Args, MaxBytes), MaxBytes);
+        false -> preview_data(Args, MaxBytes)
+    end;
 preview_trace_data(#tr{data = Data}, MaxBytes, MaxLevel) ->
     preview_term(Data, MaxBytes, 0, MaxLevel).
 
@@ -1107,7 +1112,7 @@ preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW
                 format_preview("~lp", Data, MaxBytes);
            true -> Text
         end,
-    binary:copy(limit_preview_bytes(Preview, MaxBytes)).
+    limit_preview_bytes(Preview, MaxBytes).
 
 format_preview(Format, Data, MaxBytes) ->
     unicode:characters_to_binary(io_lib:format(Format, [Data], [{chars_limit, MaxBytes}])).
