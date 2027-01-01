@@ -373,7 +373,8 @@ range(_Config) ->
     Partial = lists:sublist(Traces, 4),
     Tab = ets:new(partial, [named_table, ordered_set, {keypos, #tr.index}]),
     ets:insert(Tab, Partial),
-    Partial = tr:range(1, #{tab => Tab}).
+    Partial = tr:range(1, #{tab => Tab}),
+    [Partial] = tr:ranges(fun(_) -> true end, #{tab => Tab, output => incomplete}).
 
 range_max_depth(_Config) ->
     Traces = trace_fib3(),

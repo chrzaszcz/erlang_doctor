@@ -622,7 +622,7 @@ complete_ranges(#{traces := Traces}, Output) when Output =:= all;  Output =:= co
 incomplete_ranges(#{}, complete) ->
     [];
 incomplete_ranges(#{pid_states := States}, Output) when Output =:= all; Output =:= incomplete ->
-    lists:sort([Range || #{trace := Range} <- maps:values(States)]).
+    lists:sort([lists:reverse(Range) || #{trace := Range} <- maps:values(States)]).
 
 %% @doc Prints sorted function call statistics for the selected traces from `tab()'.
 %%
