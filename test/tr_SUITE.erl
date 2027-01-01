@@ -81,6 +81,7 @@ groups() ->
              preview,
              preview_levels,
              preview_args,
+             preview_binary,
              preview_boundaries,
              preview_budget]},
      {call_stat, [simple_total,
@@ -700,6 +701,16 @@ preview_args(_Config) ->
     ?assert(byte_size(Small) < byte_size(Large)),
     ?assertEqual(16, byte_size(Small) + byte_size(Large)),
     ?assertEqual([<<"abc...">>, <<"abc...">>], Preview([abcdefgh, abcdefgh], 12)).
+
+preview_binary(_Config) ->
+    Trace = #tr{index = 1, pid = self(), event = recv, ts = 1},
+    Preview = fun(Data, Max) -> maps:get(data, tr:to_preview(Trace#tr{data = Data}, Max, 100)) end,
+    Prefix = binary:copy(<<"x">>, 110),
+    Mixed = <<Prefix/binary, 0>>,
+    ?assertEqual(<<"<<\"", Prefix/binary, "\">>">>, Preview(Prefix, 1024)),
+    ?assertMatch(<<"<<\"xxx", _/binary>>, Preview(Prefix, 64)),
+    ?assertEqual(iolist_to_binary(io_lib:format("~lp", [Mixed])), Preview(Mixed, 1024)),
+    ?assert(byte_size(Preview(Mixed, 200)) =< 200).
 
 preview_boundaries(_Config) ->
     Trace = #tr{index = 1, pid = self(), event = return, ts = 1},

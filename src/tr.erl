@@ -1094,10 +1094,18 @@ preview_trace_data(#tr{data = Data}, MaxBytes, MaxLevel) ->
     preview_term(Data, MaxBytes, 0, MaxLevel).
 
 preview_data(Data, MaxBytes) when is_integer(MaxBytes), MaxBytes >= ?MIN_PREVIEW_BYTES ->
-    %% A fixed print depth would truncate long binaries even with a larger budget.
-    Text = io_lib:format("~tp", [Data], [{chars_limit, MaxBytes}]),
-    Preview = limit_preview_bytes(unicode:characters_to_binary(Text), MaxBytes),
-    binary:copy(Preview).
+    Text = format_preview("~tp", Data, MaxBytes),
+    %% ~tp can stop at a printable binary prefix even with budget left.
+    Preview =
+        if is_binary(Data), byte_size(Text) < MaxBytes, byte_size(Text) >= 5,
+           binary_part(Text, byte_size(Text), -5) =:= <<"...>>">> ->
+                format_preview("~lp", Data, MaxBytes);
+           true -> Text
+        end,
+    binary:copy(limit_preview_bytes(Preview, MaxBytes)).
+
+format_preview(Format, Data, MaxBytes) ->
+    unicode:characters_to_binary(io_lib:format(Format, [Data], [{chars_limit, MaxBytes}])).
 
 %% chars_limit is soft. Reserve space for "..." and discard any partial UTF-8 character.
 limit_preview_bytes(Bin, MaxBytes) when byte_size(Bin) =< MaxBytes ->
